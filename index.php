@@ -1,0 +1,159 @@
+<?php
+declare(strict_types=1);
+
+// Login -> text (max 128 chars) -> AI (OpenCode Go, OpenAI-compatible chat completions) -> answer.
+// Settings and login credentials come from config.php (not in git; see config.example.php).
+
+const MAX_INPUT_CHARS = 128;
+
+function ask_ai(string $prompt, array $cfg): string
+{
+    if (empty($cfg['url']) || empty($cfg['key']) || empty($cfg['model'])) {
+        throw new RuntimeException('Server is not configured: url, key and model must be set in config.php.');
+    }
+
+    $payload = json_encode(
+        ['model' => $cfg['model'], 'messages' => [['role' => 'user', 'content' => $prompt]]],
+        JSON_UNESCAPED_UNICODE
+    );
+    if ($payload === false) {
+        throw new RuntimeException('Input is not valid UTF-8.');
+    }
+
+    $ch = curl_init($cfg['url']);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $payload,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => (int)($cfg['timeout'] ?? 60),
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $cfg['key'],
+            'User-Agent: ai-text-webapp/1.0',
+            // Required by OpenCode Go; one id per request (no conversation state).
+            'x-opencode-session: ' . bin2hex(random_bytes(16)),
+        ],
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+
+    if ($body === false) {
+        throw new RuntimeException('AI API request failed.');
+    }
+    if ($status < 200 || $status >= 300) {
+        throw new RuntimeException('AI API returned HTTP ' . $status . '.');
+    }
+
+    $data = json_decode((string)$body, true);
+    $content = $data['choices'][0]['message']['content'] ?? null;
+    if (!is_string($content)) {
+        throw new RuntimeException('Unexpected response from AI API.');
+    }
+    return $content;
+}
+
+function text_length(string $s): int
+{
+    return function_exists('mb_strlen')
+        ? mb_strlen($s, 'UTF-8')
+        : (int)preg_match_all('/./us', $s);
+}
+
+function check_login(string $user, string $pass, array $cfg): bool
+{
+    $auth = $cfg['auth'] ?? null;
+    if (!is_array($auth) || empty($auth['user']) || empty($auth['pass'])) {
+        return false;
+    }
+    return hash_equals((string)$auth['user'], $user) && hash_equals((string)$auth['pass'], $pass);
+}
+
+function h(string $s): string
+{
+    return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+$cfgFile = __DIR__ . '/config.php';
+$cfg = is_file($cfgFile) ? require $cfgFile : [];
+if (!is_array($cfg)) {
+    $cfg = [];
+}
+
+session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'secure' => true, 'httponly' => true, 'samesite' => 'Lax']);
+session_start();
+
+if (isset($_GET['logout'])) {
+    $_SESSION = [];
+    session_destroy();
+    header('Location: ./');
+    exit;
+}
+
+$isPost = $_SERVER['REQUEST_METHOD'] === 'POST';
+$loggedIn = !empty($_SESSION['auth']);
+$loginError = null;
+
+if ($isPost && !$loggedIn && isset($_POST['login'])) {
+    if (check_login((string)($_POST['user'] ?? ''), (string)($_POST['pass'] ?? ''), $cfg)) {
+        session_regenerate_id(true);
+        $_SESSION['auth'] = true;
+        header('Location: ./');
+        exit;
+    }
+    $loginError = 'Invalid login or password.';
+}
+
+$prompt = '';
+$answer = null;
+$error = null;
+
+if ($isPost && $loggedIn && isset($_POST['text'])) {
+    $prompt = trim((string)$_POST['text']);
+    if ($prompt === '') {
+        $error = 'Please enter some text.';
+    } elseif (text_length($prompt) > MAX_INPUT_CHARS) {
+        $error = 'Input must be at most ' . MAX_INPUT_CHARS . ' characters.';
+    } else {
+        try {
+            $answer = ask_ai($prompt, $cfg);
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+    }
+}
+
+header('Content-Type: text/html; charset=utf-8');
+?>
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Ask AI</title></head>
+<body>
+<?php if (!$loggedIn): ?>
+<h1>Login</h1>
+<form method="post" action="">
+<input type="hidden" name="login" value="1">
+<label>Login <input name="user" required autocomplete="username"></label><br>
+<label>Password <input type="password" name="pass" required autocomplete="current-password"></label><br>
+<button type="submit">Log in</button>
+</form>
+<?php if ($loginError !== null): ?>
+<p style="color:#b00"><?= h($loginError) ?></p>
+<?php endif; ?>
+<?php else: ?>
+<p><a href="?logout=1">Log out</a></p>
+<h1>Ask AI</h1>
+<form method="post" action="">
+<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea><br>
+<button type="submit">Send</button>
+</form>
+<?php if ($error !== null): ?>
+<p style="color:#b00"><?= h($error) ?></p>
+<?php endif; ?>
+<?php if ($answer !== null): ?>
+<h2>Answer</h2>
+<div style="white-space:pre-wrap"><?= h($answer) ?></div>
+<?php endif; ?>
+<?php endif; ?>
+</body>
+</html>
