@@ -1,21 +1,33 @@
 <?php
 declare(strict_types=1);
 
-// Login -> text (max 128 chars) -> AI (OpenCode Go, OpenAI-compatible chat completions) -> answer.
+// Login -> text (max 128 chars) + optional max tokens / stop sequences
+// -> AI (OpenCode Go, OpenAI-compatible chat completions) -> answer.
 // Settings and login credentials come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 128;
+const MAX_STOP_SEQUENCES = 4;
+const MAX_STOP_CHARS = 64;
+const MAX_TOKENS_LIMIT = 32768;
 
-function ask_ai(string $prompt, array $cfg): string
+function ask_ai(string $prompt, array $cfg, ?array $stop = null, ?int $maxTokens = null): string
 {
     if (empty($cfg['url']) || empty($cfg['key']) || empty($cfg['model'])) {
         throw new RuntimeException('Server is not configured: url, key and model must be set in config.php.');
     }
 
-    $payload = json_encode(
-        ['model' => $cfg['model'], 'messages' => [['role' => 'user', 'content' => $prompt]]],
-        JSON_UNESCAPED_UNICODE
-    );
+    $request = [
+        'model' => $cfg['model'],
+        'messages' => [['role' => 'user', 'content' => $prompt]],
+    ];
+    if ($stop !== null && $stop !== []) {
+        $request['stop'] = array_values($stop);
+    }
+    if ($maxTokens !== null) {
+        $request['max_tokens'] = $maxTokens;
+    }
+
+    $payload = json_encode($request, JSON_UNESCAPED_UNICODE);
     if ($payload === false) {
         throw new RuntimeException('Input is not valid UTF-8.');
     }
@@ -46,7 +58,14 @@ function ask_ai(string $prompt, array $cfg): string
     }
 
     $data = json_decode((string)$body, true);
-    $content = $data['choices'][0]['message']['content'] ?? null;
+    if (!is_array($data) || !isset($data['choices'][0])) {
+        throw new RuntimeException('Unexpected response from AI API.');
+    }
+    $content = $data['choices'][0]['message']['content'] ?? '';
+    // Content is null when a stop sequence removed the whole answer or max tokens cut it off.
+    if ($content === null) {
+        $content = '';
+    }
     if (!is_string($content)) {
         throw new RuntimeException('Unexpected response from AI API.');
     }
@@ -58,6 +77,34 @@ function text_length(string $s): int
     return function_exists('mb_strlen')
         ? mb_strlen($s, 'UTF-8')
         : (int)preg_match_all('/./us', $s);
+}
+
+function parse_stop(string $raw): array
+{
+    $parts = array_values(array_filter(
+        array_map('trim', explode(',', $raw)),
+        static fn(string $s): bool => $s !== ''
+    ));
+    if (count($parts) > MAX_STOP_SEQUENCES) {
+        throw new RuntimeException('At most ' . MAX_STOP_SEQUENCES . ' stop sequences (comma-separated).');
+    }
+    foreach ($parts as $part) {
+        if (text_length($part) > MAX_STOP_CHARS) {
+            throw new RuntimeException('Each stop sequence must be at most ' . MAX_STOP_CHARS . ' characters.');
+        }
+    }
+    return $parts;
+}
+
+function parse_max_tokens(string $raw): ?int
+{
+    if ($raw === '') {
+        return null;
+    }
+    if (!preg_match('/^\d+$/', $raw) || (int)$raw < 1 || (int)$raw > MAX_TOKENS_LIMIT) {
+        throw new RuntimeException('Max tokens must be a whole number between 1 and ' . MAX_TOKENS_LIMIT . '.');
+    }
+    return (int)$raw;
 }
 
 function check_login(string $user, string $pass, array $cfg): bool
@@ -105,18 +152,25 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 }
 
 $prompt = '';
+$stopRaw = '';
+$maxTokensRaw = '';
 $answer = null;
 $error = null;
 
 if ($isPost && $loggedIn && isset($_POST['text'])) {
     $prompt = trim((string)$_POST['text']);
+    $stopRaw = trim((string)($_POST['stop'] ?? ''));
+    $maxTokensRaw = trim((string)($_POST['max_tokens'] ?? ''));
+
     if ($prompt === '') {
         $error = 'Please enter some text.';
     } elseif (text_length($prompt) > MAX_INPUT_CHARS) {
         $error = 'Input must be at most ' . MAX_INPUT_CHARS . ' characters.';
     } else {
         try {
-            $answer = ask_ai($prompt, $cfg);
+            $stop = parse_stop($stopRaw);
+            $maxTokens = parse_max_tokens($maxTokensRaw);
+            $answer = ask_ai($prompt, $cfg, $stop, $maxTokens);
         } catch (RuntimeException $e) {
             $error = $e->getMessage();
         }
@@ -145,6 +199,8 @@ header('Content-Type: text/html; charset=utf-8');
 <h1>Ask AI</h1>
 <form method="post" action="">
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea><br>
+<label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label><br>
+<label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label><br>
 <button type="submit">Send</button>
 </form>
 <?php if ($error !== null): ?>
@@ -153,6 +209,9 @@ header('Content-Type: text/html; charset=utf-8');
 <?php if ($answer !== null): ?>
 <h2>Answer</h2>
 <div style="white-space:pre-wrap"><?= h($answer) ?></div>
+<?php if ($answer === ''): ?>
+<p><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
+<?php endif; ?>
 <?php endif; ?>
 <?php endif; ?>
 </body>
