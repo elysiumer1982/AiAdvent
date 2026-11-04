@@ -9,8 +9,9 @@ const MAX_INPUT_CHARS = 128;
 const MAX_STOP_SEQUENCES = 4;
 const MAX_STOP_CHARS = 64;
 const MAX_TOKENS_LIMIT = 32768;
+const REASONING_EFFORTS = ['low', 'medium', 'high'];
 
-function ask_ai(string $prompt, array $cfg, ?array $stop = null, ?int $maxTokens = null): string
+function ask_ai(string $prompt, array $cfg, array $opts = []): string
 {
     if (empty($cfg['url']) || empty($cfg['key']) || empty($cfg['model'])) {
         throw new RuntimeException('Server is not configured: url, key and model must be set in config.php.');
@@ -20,11 +21,14 @@ function ask_ai(string $prompt, array $cfg, ?array $stop = null, ?int $maxTokens
         'model' => $cfg['model'],
         'messages' => [['role' => 'user', 'content' => $prompt]],
     ];
-    if ($stop !== null && $stop !== []) {
-        $request['stop'] = array_values($stop);
+    if (!empty($opts['stop'])) {
+        $request['stop'] = array_values($opts['stop']);
     }
-    if ($maxTokens !== null) {
-        $request['max_tokens'] = $maxTokens;
+    if (isset($opts['max_tokens'])) {
+        $request['max_tokens'] = (int)$opts['max_tokens'];
+    }
+    if (!empty($opts['reasoning'])) {
+        $request['reasoning'] = ['effort' => $opts['reasoning']];
     }
 
     $payload = json_encode($request, JSON_UNESCAPED_UNICODE);
@@ -107,6 +111,18 @@ function parse_max_tokens(string $raw): ?int
     return (int)$raw;
 }
 
+function parse_reasoning(string $raw): ?string
+{
+    if ($raw === '') {
+        return null;
+    }
+    $value = strtolower($raw);
+    if (!in_array($value, REASONING_EFFORTS, true)) {
+        throw new RuntimeException('Reasoning effort must be Low, Medium or High.');
+    }
+    return $value;
+}
+
 function check_login(string $user, string $pass, array $cfg): bool
 {
     $auth = $cfg['auth'] ?? null;
@@ -154,6 +170,7 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 $prompt = '';
 $stopRaw = '';
 $maxTokensRaw = '';
+$reasoningRaw = '';
 $answer = null;
 $error = null;
 
@@ -161,6 +178,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $prompt = trim((string)$_POST['text']);
     $stopRaw = trim((string)($_POST['stop'] ?? ''));
     $maxTokensRaw = trim((string)($_POST['max_tokens'] ?? ''));
+    $reasoningRaw = trim((string)($_POST['reasoning'] ?? ''));
 
     if ($prompt === '') {
         $error = 'Please enter some text.';
@@ -170,7 +188,12 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
         try {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
-            $answer = ask_ai($prompt, $cfg, $stop, $maxTokens);
+            $reasoning = parse_reasoning($reasoningRaw);
+            $answer = ask_ai($prompt, $cfg, [
+                'stop' => $stop,
+                'max_tokens' => $maxTokens,
+                'reasoning' => $reasoning,
+            ]);
         } catch (RuntimeException $e) {
             $error = $e->getMessage();
         }
@@ -201,6 +224,13 @@ header('Content-Type: text/html; charset=utf-8');
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea><br>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label><br>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label><br>
+<label>Reasoning effort
+<select name="reasoning">
+<?php foreach (['' => 'Default', 'low' => 'Low', 'medium' => 'Medium', 'high' => 'High'] as $value => $label): ?>
+<option value="<?= h($value) ?>"<?= strtolower($reasoningRaw) === $value ? ' selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach; ?>
+</select>
+</label><br>
 <button type="submit">Send</button>
 </form>
 <?php if ($error !== null): ?>

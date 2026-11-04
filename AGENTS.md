@@ -6,7 +6,7 @@
 
 ## Project
 - PHP web app: login, then a text box (max 128 characters, enforced server-side and by `maxlength`); the text is sent to an AI model over REST and the answer is shown.
-- Optional request fields, sent only when filled: **Max tokens** (integer 1-32768) and **Stop sequences** (comma-separated; at most 4, each at most 64 chars).
+- Optional request fields, sent only when filled: **Max tokens** (integer 1-32768), **Stop sequences** (comma-separated; at most 4, each at most 64 chars), and **Reasoning effort** (dropdown: Default, Low, Medium, High).
 - Single file `index.php` (PHP 8.2, cURL, JSON, sessions). No framework, no Composer.
 - Auth: session-based login form in `index.php`. Login/password are in `config.php` under `auth` (values not recorded here). Logout is `?logout=1`.
 - Live at https://co542363.tw1.ru/ai/ (`public_html/ai/` on the host).
@@ -14,7 +14,7 @@
   - URL: `https://opencode.ai/inference/go/openai/v1/chat/completions`
   - Model: `glm-5.3-flash` (IDs at https://opencode.ai/inference/go/v1/models)
   - `ask_ai()` sends `Authorization: Bearer <key>`, a custom `User-Agent`, and `x-opencode-session` (required; without it Go returns HTTP 400 `MissingSessionID`).
-  - Request body: `{model, messages}` plus optional `stop` (array) and `max_tokens` (int). Verified against Go.
+  - Request body: `{model, messages}` plus optional `stop` (array), `max_tokens` (int), and `reasoning: {effort: "low"|"medium"|"high"}`. Verified against Go (`reasoning_effort` also works, but the app uses the nested form).
   - The API can return `message.content: null` (stop sequence removed the whole answer, or the token limit was hit). The app treats that as an empty answer and shows a note; do not treat it as an API error.
 - Settings: `config.php` returns `url`, `key`, `model`, `timeout`, `auth`. It is git-ignored and must be uploaded to the host separately. `config.example.php` is the committed template. The app shows "not configured" if AI values are missing; a login always fails if `auth` is missing.
 - `config.php` has no output, so requesting it directly returns an empty page. Keep it free of closing `?>` and stray whitespace.
