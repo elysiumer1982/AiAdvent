@@ -221,7 +221,7 @@ header('Content-Type: text/html; charset=utf-8');
 <p><a href="?logout=1">Log out</a></p>
 <h1>Ask AI</h1>
 <form method="post" action="">
-<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea><br>
+<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required style="box-sizing:border-box;width:1214px;height:382px"><?= h($prompt) ?></textarea><br>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label><br>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label><br>
 <label>Reasoning effort
