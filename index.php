@@ -1,8 +1,9 @@
 <?php
 declare(strict_types=1);
 
-// Login -> text (max 128 chars) + optional max tokens / stop sequences
-// -> AI (OpenCode Go, OpenAI-compatible chat completions) -> answer.
+// Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
+// The conversation is kept in the PHP session and sent to the API with every message.
+// It survives the redirect after a message but is cleared on a normal page reload.
 // Settings and login credentials come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 65536;
@@ -10,8 +11,9 @@ const MAX_STOP_SEQUENCES = 4;
 const MAX_STOP_CHARS = 64;
 const MAX_TOKENS_LIMIT = 32768;
 const REASONING_EFFORTS = ['low', 'medium', 'high'];
+const MAX_HISTORY_MESSAGES = 20;
 
-function ask_ai(string $prompt, array $cfg, array $opts = []): string
+function ask_ai(array $messages, array $cfg, array $opts = []): string
 {
     if (empty($cfg['url']) || empty($cfg['key']) || empty($cfg['model'])) {
         throw new RuntimeException('Server is not configured: url, key and model must be set in config.php.');
@@ -19,7 +21,7 @@ function ask_ai(string $prompt, array $cfg, array $opts = []): string
 
     $request = [
         'model' => $cfg['model'],
-        'messages' => [['role' => 'user', 'content' => $prompt]],
+        'messages' => array_values($messages),
     ];
     if (!empty($opts['stop'])) {
         $request['stop'] = array_values($opts['stop']);
@@ -167,11 +169,23 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
     $loginError = 'Invalid login or password.';
 }
 
+$history = (isset($_SESSION['messages']) && is_array($_SESSION['messages'])) ? $_SESSION['messages'] : [];
+
+// Keep history only for the GET that follows a submitted message; drop it on any other load,
+// which is what makes the chat reset when the page is reloaded.
+if (!$isPost) {
+    if (!empty($_SESSION['prg'])) {
+        unset($_SESSION['prg']);
+    } else {
+        $history = [];
+        $_SESSION['messages'] = [];
+    }
+}
+
 $prompt = '';
 $stopRaw = '';
 $maxTokensRaw = '';
 $reasoningRaw = '';
-$answer = null;
 $error = null;
 
 if ($isPost && $loggedIn && isset($_POST['text'])) {
@@ -189,11 +203,29 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
             $reasoning = parse_reasoning($reasoningRaw);
-            $answer = ask_ai($prompt, $cfg, [
+
+            $conversation = $history;
+            $conversation[] = ['role' => 'user', 'content' => $prompt];
+            if (count($conversation) > MAX_HISTORY_MESSAGES) {
+                $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
+            }
+
+            $answer = ask_ai($conversation, $cfg, [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
             ]);
+
+            $conversation[] = ['role' => 'assistant', 'content' => $answer];
+            if (count($conversation) > MAX_HISTORY_MESSAGES) {
+                $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
+            }
+            $_SESSION['messages'] = $conversation;
+            $_SESSION['prg'] = true;
+
+            // Redirect so a reload does not resubmit the message (and does clear the chat).
+            header('Location: ./', true, 303);
+            exit;
         } catch (RuntimeException $e) {
             $error = $e->getMessage();
         }
@@ -219,7 +251,24 @@ header('Content-Type: text/html; charset=utf-8');
 <?php endif; ?>
 <?php else: ?>
 <p><a href="?logout=1">Log out</a></p>
-<h1>Ask AI</h1>
+<h1>Chat</h1>
+<div id="chat">
+<?php if ($history === []): ?>
+<p><em>No messages yet. Chat history is kept until you reload the page.</em></p>
+<?php else: ?>
+<?php foreach ($history as $message): ?>
+<?php if (!is_array($message)) { continue; } ?>
+<div class="msg" style="border-top:1px solid #ddd;padding:8px 0">
+<strong><?= ($message['role'] ?? '') === 'user' ? 'You' : 'AI' ?>:</strong>
+<div style="white-space:pre-wrap"><?= h((string)($message['content'] ?? '')) ?></div>
+<?php if (($message['role'] ?? '') === 'assistant' && ($message['content'] ?? '') === ''): ?>
+<p><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
+<?php endif; ?>
+</div>
+<?php endforeach; ?>
+<?php endif; ?>
+</div>
+<h2>Ask</h2>
 <form method="post" action="">
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required style="box-sizing:border-box;width:1214px;height:382px"><?= h($prompt) ?></textarea><br>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label><br>
@@ -235,13 +284,6 @@ header('Content-Type: text/html; charset=utf-8');
 </form>
 <?php if ($error !== null): ?>
 <p style="color:#b00"><?= h($error) ?></p>
-<?php endif; ?>
-<?php if ($answer !== null): ?>
-<h2>Answer</h2>
-<div style="white-space:pre-wrap"><?= h($answer) ?></div>
-<?php if ($answer === ''): ?>
-<p><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
-<?php endif; ?>
 <?php endif; ?>
 <?php endif; ?>
 </body>
