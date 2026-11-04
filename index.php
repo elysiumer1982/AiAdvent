@@ -5,7 +5,7 @@ declare(strict_types=1);
 // -> AI (OpenCode Go, OpenAI-compatible chat completions) -> answer.
 // Settings and login credentials come from config.php (not in git; see config.example.php).
 
-const MAX_INPUT_CHARS = 128;
+const MAX_INPUT_CHARS = 65536;
 const MAX_STOP_SEQUENCES = 4;
 const MAX_STOP_CHARS = 64;
 const MAX_TOKENS_LIMIT = 32768;

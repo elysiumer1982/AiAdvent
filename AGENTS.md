@@ -5,7 +5,7 @@
 - No automated tests. Verify by uploading and requesting the page on the host (see Deployment).
 
 ## Project
-- PHP web app: login, then a text box (max 128 characters, enforced server-side and by `maxlength`); the text is sent to an AI model over REST and the answer is shown.
+- PHP web app: login, then a text box (max 65536 characters, enforced server-side and by `maxlength`); the text is sent to an AI model over REST and the answer is shown.
 - Optional request fields, sent only when filled: **Max tokens** (integer 1-32768), **Stop sequences** (comma-separated; at most 4, each at most 64 chars), and **Reasoning effort** (dropdown: Default, Low, Medium, High).
 - Single file `index.php` (PHP 8.2, cURL, JSON, sessions). No framework, no Composer.
 - Auth: session-based login form in `index.php`. Login/password are in `config.php` under `auth` (values not recorded here). Logout is `?logout=1`.
