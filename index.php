@@ -13,14 +13,33 @@ const MAX_TOKENS_LIMIT = 32768;
 const REASONING_EFFORTS = ['low', 'medium', 'high'];
 const MAX_HISTORY_MESSAGES = 20;
 
-function ask_ai(array $messages, array $cfg, array $opts = []): string
+// Selectable engines. The URL differs per provider: OpenCode Go vs OpenCode Zen.
+const ENGINES = [
+    'glm-5.3-flash' => [
+        'label' => 'GLM-5.3-Flash',
+        'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'model' => 'glm-5.3-flash',
+    ],
+    'nemotron-3.5-lightning-free' => [
+        'label' => 'Nemotron 3.5 Lightning',
+        'url' => 'https://opencode.ai/inference/openai/v1/chat/completions',
+        'model' => 'nemotron-3.5-lightning-free',
+    ],
+    'beam-free' => [
+        'label' => 'Beam',
+        'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'model' => 'beam-free',
+    ],
+];
+
+function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): string
 {
-    if (empty($cfg['url']) || empty($cfg['key']) || empty($cfg['model'])) {
-        throw new RuntimeException('Server is not configured: url, key and model must be set in config.php.');
+    if (empty($cfg['key']) || empty($engine['url']) || empty($engine['model'])) {
+        throw new RuntimeException('Server is not configured: the key must be set in config.php.');
     }
 
     $request = [
-        'model' => $cfg['model'],
+        'model' => $engine['model'],
         'messages' => array_values($messages),
     ];
     if (!empty($opts['stop'])) {
@@ -38,7 +57,7 @@ function ask_ai(array $messages, array $cfg, array $opts = []): string
         throw new RuntimeException('Input is not valid UTF-8.');
     }
 
-    $ch = curl_init($cfg['url']);
+    $ch = curl_init($engine['url']);
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $payload,
@@ -60,7 +79,13 @@ function ask_ai(array $messages, array $cfg, array $opts = []): string
         throw new RuntimeException('AI API request failed.');
     }
     if ($status < 200 || $status >= 300) {
-        throw new RuntimeException('AI API returned HTTP ' . $status . '.');
+        $detail = '';
+        $err = json_decode((string)$body, true);
+        $msg = is_array($err) ? ($err['error']['message'] ?? $err['message'] ?? '') : '';
+        if (is_string($msg) && $msg !== '') {
+            $detail = ' ' . substr($msg, 0, 300);
+        }
+        throw new RuntimeException('AI API returned HTTP ' . $status . '.' . $detail);
     }
 
     $data = json_decode((string)$body, true);
@@ -125,6 +150,15 @@ function parse_reasoning(string $raw): ?string
     return $value;
 }
 
+function resolve_engine_id(string $id, array $cfg): string
+{
+    if (isset(ENGINES[$id])) {
+        return $id;
+    }
+    $default = (string)($cfg['default_engine'] ?? '');
+    return isset(ENGINES[$default]) ? $default : 'glm-5.3-flash';
+}
+
 function check_login(string $user, string $pass, array $cfg): bool
 {
     $auth = $cfg['auth'] ?? null;
@@ -170,6 +204,7 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 }
 
 $history = (isset($_SESSION['messages']) && is_array($_SESSION['messages'])) ? $_SESSION['messages'] : [];
+$engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
 
 // Keep history only for the GET that follows a submitted message; drop it on any other load,
 // which is what makes the chat reset when the page is reloaded.
@@ -193,12 +228,20 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $stopRaw = trim((string)($_POST['stop'] ?? ''));
     $maxTokensRaw = trim((string)($_POST['max_tokens'] ?? ''));
     $reasoningRaw = trim((string)($_POST['reasoning'] ?? ''));
+    $engineRaw = trim((string)($_POST['engine'] ?? ''));
 
-    if ($prompt === '') {
+    if ($engineRaw !== '' && !isset(ENGINES[$engineRaw])) {
+        $error = 'Unknown AI engine.';
+    } elseif ($engineRaw !== '') {
+        $engineId = $engineRaw;
+        $_SESSION['engine'] = $engineId;
+    }
+
+    if ($error === null && $prompt === '') {
         $error = 'Please enter some text.';
-    } elseif (text_length($prompt) > MAX_INPUT_CHARS) {
+    } elseif ($error === null && text_length($prompt) > MAX_INPUT_CHARS) {
         $error = 'Input must be at most ' . MAX_INPUT_CHARS . ' characters.';
-    } else {
+    } elseif ($error === null) {
         try {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
@@ -210,7 +253,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
             }
 
-            $answer = ask_ai($conversation, $cfg, [
+            $answer = ask_ai($conversation, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
@@ -315,6 +358,13 @@ button:hover{background:hsl(62,100%,82%)}
 <h2>Ask</h2>
 <form method="post" action="">
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
+<label>AI engine
+<select name="engine">
+<?php foreach (ENGINES as $id => $engine): ?>
+<option value="<?= h($id) ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
+<?php endforeach; ?>
+</select>
+</label>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
 <label>Reasoning effort

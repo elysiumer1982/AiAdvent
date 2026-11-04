@@ -9,17 +9,22 @@
 - History: stored in `$_SESSION['messages']` (array of `{role, content}`) and sent as the `messages` array with each request. It survives the redirect after a message but is cleared on any other page load (reload), giving "history until page reload". Capped at `MAX_HISTORY_MESSAGES` = 20 messages.
 - Success uses POST/redirect/GET: append messages, set `$_SESSION['prg']`, then `303` to `./`; the following GET keeps history and unsets the flag, any later GET clears it. Do not replace this with a direct POST render, or reload would resubmit and duplicate messages.
 - Optional request fields, sent only when filled: **Max tokens** (integer 1-32768), **Stop sequences** (comma-separated; at most 4, each at most 64 chars), and **Reasoning effort** (dropdown: Default, Low, Medium, High).
+- AI engine selector: `ENGINES` in `index.php` maps three ids to `{label, url, model}`. Selection is stored in `$_SESSION['engine']` (survives the redirect), defaults to `config.php` → `default_engine`, and an unknown id is rejected with "Unknown AI engine." All engines get the same `messages` history.
+  - `glm-5.3-flash` → GLM-5.3-Flash, OpenCode Go endpoint.
+  - `beam-free` → Beam, OpenCode Go endpoint.
+  - `nemotron-3.5-lightning-free` → Nemotron 3.5 Lightning, OpenCode Zen endpoint (`https://opencode.ai/inference/openai/v1/chat/completions`, no `/go/`). This is a Zen free model, not in the Go model list.
+- Provider caveats verified from the host (Russia): Beam over Go returns HTTP 403 "This model is not available in your country" (Beam Free is region-limited), and Zen free models return HTTP 429 `FreeUsageLimitError` once the free quota is used. The app surfaces the provider text in the error paragraph; these are environmental, not app bugs.
 - Single file `index.php` (PHP 8.2, cURL, JSON, sessions). No framework, no Composer.
 - UI: inline `<style>` in `index.php` uses OpenCode's dark palette (bg `hsl(0,9%,7%)`, text `hsl(0,4%,71%)`, accent `hsl(62,100%,90%)`) and a monospace font. The transcript `#chat` is the same 1214x382 box as the textarea, with `overflow-y:auto`; inline JS scrolls it to the bottom after load. Both are capped by `max-width:100%`.
 - Auth: session-based login form in `index.php`. Login/password are in `config.php` under `auth` (values not recorded here). Logout is `?logout=1`.
 - Live at https://co542363.tw1.ru/ai/ (`public_html/ai/` on the host).
-- AI provider: OpenCode Go (https://opencode.ai/docs/go), OpenAI-compatible chat completions.
-  - URL: `https://opencode.ai/inference/go/openai/v1/chat/completions`
-  - Model: `glm-5.3-flash` (IDs at https://opencode.ai/inference/go/v1/models)
+- AI providers: OpenCode Go (https://opencode.ai/docs/go) for GLM/Beam and OpenCode Zen for Nemotron; both are OpenAI-compatible chat completions.
+  - Go URL: `https://opencode.ai/inference/go/openai/v1/chat/completions` (IDs at https://opencode.ai/inference/go/v1/models; includes `glm-5.3-flash`, `beam-free`, no Nemotron)
+  - Zen URL: `https://opencode.ai/inference/openai/v1/chat/completions` (IDs at https://opencode.ai/zen/v1/models; includes `nemotron-3.5-lightning-free`, `beam-free`, `glm-5.3-flash-free`)
   - `ask_ai()` sends `Authorization: Bearer <key>`, a custom `User-Agent`, and `x-opencode-session` (required; without it Go returns HTTP 400 `MissingSessionID`).
   - Request body: `{model, messages}` where `messages` is the full session conversation, plus optional `stop` (array), `max_tokens` (int), and `reasoning: {effort: "low"|"medium"|"high"}`. Verified against Go (`reasoning_effort` also works, but the app uses the nested form).
   - The API can return `message.content: null` (stop sequence removed the whole answer, or the token limit was hit). The app treats that as an empty answer and shows a note; do not treat it as an API error.
-- Settings: `config.php` returns `url`, `key`, `model`, `timeout`, `auth`. It is git-ignored and must be uploaded to the host separately. `config.example.php` is the committed template. The app shows "not configured" if AI values are missing; a login always fails if `auth` is missing.
+- Settings: `config.php` returns `key`, `default_engine`, `timeout`, `auth` (no per-app `url`/`model`; those live in `ENGINES`). It is git-ignored and must be uploaded to the host separately. `config.example.php` is the committed template. The app shows "not configured" if AI values are missing; a login always fails if `auth` is missing.
 - `config.php` has no output, so requesting it directly returns an empty page. Keep it free of closing `?>` and stray whitespace.
 
 ## Deployment (FTP)
