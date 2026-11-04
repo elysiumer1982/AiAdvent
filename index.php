@@ -237,7 +237,7 @@ header('Content-Type: text/html; charset=utf-8');
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><title>OpenCode Chat</title>
+<meta charset="utf-8"><title>Chat</title>
 <style>
 :root{
   --bg:hsl(0,9%,7%);
@@ -295,7 +295,7 @@ button:hover{background:hsl(62,100%,82%)}
 <?php endif; ?>
 <?php else: ?>
 <p><a href="?logout=1">Log out</a></p>
-<h1>OpenCode Chat</h1>
+<h1>Chat</h1>
 <div id="chat">
 <?php if ($history === []): ?>
 <p class="empty"><em>No messages yet. Chat history is kept until you reload the page.</em></p>
