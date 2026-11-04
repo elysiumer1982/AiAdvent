@@ -10,6 +10,7 @@
 - Success uses POST/redirect/GET: append messages, set `$_SESSION['prg']`, then `303` to `./`; the following GET keeps history and unsets the flag, any later GET clears it. Do not replace this with a direct POST render, or reload would resubmit and duplicate messages.
 - Optional request fields, sent only when filled: **Max tokens** (integer 1-32768), **Stop sequences** (comma-separated; at most 4, each at most 64 chars), and **Reasoning effort** (dropdown: Default, Low, Medium, High).
 - Single file `index.php` (PHP 8.2, cURL, JSON, sessions). No framework, no Composer.
+- UI: inline `<style>` in `index.php` uses OpenCode's dark palette (bg `hsl(0,9%,7%)`, text `hsl(0,4%,71%)`, accent `hsl(62,100%,90%)`) and a monospace font. The transcript `#chat` is the same 1214x382 box as the textarea, with `overflow-y:auto`; inline JS scrolls it to the bottom after load. Both are capped by `max-width:100%`.
 - Auth: session-based login form in `index.php`. Login/password are in `config.php` under `auth` (values not recorded here). Logout is `?logout=1`.
 - Live at https://co542363.tw1.ru/ai/ (`public_html/ai/` on the host).
 - AI provider: OpenCode Go (https://opencode.ai/docs/go), OpenAI-compatible chat completions.

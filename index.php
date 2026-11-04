@@ -236,33 +236,77 @@ header('Content-Type: text/html; charset=utf-8');
 ?>
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Ask AI</title></head>
+<head>
+<meta charset="utf-8"><title>OpenCode Chat</title>
+<style>
+:root{
+  --bg:hsl(0,9%,7%);
+  --bg-weak:hsl(0,6%,10%);
+  --bg-hover:hsl(0,6%,15%);
+  --text:hsl(0,4%,71%);
+  --text-weak:hsl(0,2%,49%);
+  --text-strong:hsl(0,15%,94%);
+  --border:hsl(0,3%,28%);
+  --border-weak:hsl(0,4%,23%);
+  --accent:hsl(62,100%,90%);
+  --accent-text:hsl(0,9%,7%);
+  --danger:#ff453a;
+}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--text);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:14px;line-height:1.5}
+h1{font-size:20px;color:var(--text-strong);margin:0 0 12px}
+h2{font-size:16px;color:var(--text-strong);margin:16px 0 8px}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+#chat{width:1214px;height:382px;max-width:100%;overflow-y:auto;background:var(--bg-weak);
+  border:1px solid var(--border);border-radius:6px;padding:8px 12px}
+.msg{padding:8px 0;border-top:1px solid var(--border-weak)}
+.msg:first-child{border-top:0}
+.msg strong{color:var(--text-strong)}
+.msg.user strong{color:var(--accent)}
+.msg .text{white-space:pre-wrap;color:var(--text)}
+.empty{color:var(--text-weak);margin:0}
+form{margin-top:8px}
+label{display:block;margin:8px 0;color:var(--text-weak)}
+textarea,input,select{background:var(--bg-weak);color:var(--text-strong);
+  border:1px solid var(--border);border-radius:5px;padding:6px 8px;font:inherit}
+textarea{width:1214px;height:382px;max-width:100%;resize:vertical}
+textarea:focus,input:focus,select:focus{outline:none;border-color:var(--accent)}
+input[type=number]{width:120px}
+input[name=stop]{width:420px;max-width:100%}
+button{background:var(--accent);color:var(--accent-text);border:0;border-radius:5px;
+  padding:8px 18px;font:inherit;font-weight:600;cursor:pointer}
+button:hover{background:hsl(62,100%,82%)}
+.error{color:var(--danger);margin:8px 0 0}
+</style>
+</head>
 <body>
 <?php if (!$loggedIn): ?>
 <h1>Login</h1>
 <form method="post" action="">
 <input type="hidden" name="login" value="1">
-<label>Login <input name="user" required autocomplete="username"></label><br>
-<label>Password <input type="password" name="pass" required autocomplete="current-password"></label><br>
+<label>Login <input name="user" required autocomplete="username"></label>
+<label>Password <input type="password" name="pass" required autocomplete="current-password"></label>
 <button type="submit">Log in</button>
 </form>
 <?php if ($loginError !== null): ?>
-<p style="color:#b00"><?= h($loginError) ?></p>
+<p class="error"><?= h($loginError) ?></p>
 <?php endif; ?>
 <?php else: ?>
 <p><a href="?logout=1">Log out</a></p>
-<h1>Chat</h1>
+<h1>OpenCode Chat</h1>
 <div id="chat">
 <?php if ($history === []): ?>
-<p><em>No messages yet. Chat history is kept until you reload the page.</em></p>
+<p class="empty"><em>No messages yet. Chat history is kept until you reload the page.</em></p>
 <?php else: ?>
 <?php foreach ($history as $message): ?>
 <?php if (!is_array($message)) { continue; } ?>
-<div class="msg" style="border-top:1px solid #ddd;padding:8px 0">
+<div class="msg <?= ($message['role'] ?? '') === 'user' ? 'user' : 'ai' ?>">
 <strong><?= ($message['role'] ?? '') === 'user' ? 'You' : 'AI' ?>:</strong>
-<div style="white-space:pre-wrap"><?= h((string)($message['content'] ?? '')) ?></div>
+<div class="text"><?= h((string)($message['content'] ?? '')) ?></div>
 <?php if (($message['role'] ?? '') === 'assistant' && ($message['content'] ?? '') === ''): ?>
-<p><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
+<p class="empty"><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
 <?php endif; ?>
 </div>
 <?php endforeach; ?>
@@ -270,21 +314,26 @@ header('Content-Type: text/html; charset=utf-8');
 </div>
 <h2>Ask</h2>
 <form method="post" action="">
-<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required style="box-sizing:border-box;width:1214px;height:382px"><?= h($prompt) ?></textarea><br>
-<label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label><br>
-<label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label><br>
+<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
+<label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
+<label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
 <label>Reasoning effort
 <select name="reasoning">
 <?php foreach (['' => 'Default', 'low' => 'Low', 'medium' => 'Medium', 'high' => 'High'] as $value => $label): ?>
 <option value="<?= h($value) ?>"<?= strtolower($reasoningRaw) === $value ? ' selected' : '' ?>><?= h($label) ?></option>
 <?php endforeach; ?>
 </select>
-</label><br>
+</label>
 <button type="submit">Send</button>
 </form>
 <?php if ($error !== null): ?>
-<p style="color:#b00"><?= h($error) ?></p>
+<p class="error"><?= h($error) ?></p>
 <?php endif; ?>
+<script>
+var c = document.getElementById('chat');
+if (c) { c.scrollTop = c.scrollHeight; }
+</script>
 <?php endif; ?>
 </body>
 </html>
+
