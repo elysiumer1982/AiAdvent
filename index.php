@@ -33,7 +33,7 @@ const ENGINES = [
     ],
 ];
 
-function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): string
+function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): array
 {
     if (empty($cfg['key']) || empty($engine['url']) || empty($engine['model'])) {
         throw new RuntimeException('Server is not configured: the key must be set in config.php.');
@@ -58,6 +58,7 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): s
         throw new RuntimeException('Input is not valid UTF-8.');
     }
 
+    $startedAt = microtime(true);
     $ch = curl_init($engine['url']);
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
@@ -75,6 +76,7 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): s
     $body = curl_exec($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     curl_close($ch);
+    $duration = microtime(true) - $startedAt;
 
     if ($body === false) {
         throw new RuntimeException('AI API request failed.');
@@ -101,7 +103,20 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): s
     if (!is_string($content)) {
         throw new RuntimeException('Unexpected response from AI API.');
     }
-    return $content;
+
+    // Token counts come from the OpenAI-compatible `usage` object; keep it for the stats panel.
+    $usage = $data['usage'] ?? null;
+
+    return [
+        'content' => $content,
+        'usage' => is_array($usage) ? $usage : [],
+        'duration' => $duration,
+    ];
+}
+
+function token_count($value): ?int
+{
+    return is_numeric($value) ? (int)$value : null;
 }
 
 function text_length(string $s): int
@@ -206,6 +221,7 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 
 $history = (isset($_SESSION['messages']) && is_array($_SESSION['messages'])) ? $_SESSION['messages'] : [];
 $engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
+$stats = (isset($_SESSION['stats']) && is_array($_SESSION['stats'])) ? $_SESSION['stats'] : null;
 
 // Keep history only for the GET that follows a submitted message; drop it on any other load,
 // which is what makes the chat reset when the page is reloaded.
@@ -215,6 +231,8 @@ if (!$isPost) {
     } else {
         $history = [];
         $_SESSION['messages'] = [];
+        $stats = null;
+        unset($_SESSION['stats']);
     }
 }
 
@@ -254,17 +272,26 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
             }
 
-            $answer = ask_ai($conversation, $cfg, ENGINES[$engineId], [
+            $result = ask_ai($conversation, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
             ]);
+            $answer = $result['content'];
+            $usage = $result['usage'];
 
             $conversation[] = ['role' => 'assistant', 'content' => $answer];
             if (count($conversation) > MAX_HISTORY_MESSAGES) {
                 $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
             }
             $_SESSION['messages'] = $conversation;
+            $_SESSION['stats'] = [
+                'engine' => ENGINES[$engineId]['label'],
+                'prompt_tokens' => token_count($usage['prompt_tokens'] ?? null),
+                'completion_tokens' => token_count($usage['completion_tokens'] ?? null),
+                'total_tokens' => token_count($usage['total_tokens'] ?? null),
+                'seconds' => $result['duration'],
+            ];
             $_SESSION['prg'] = true;
 
             // Redirect so a reload does not resubmit the message (and does clear the chat).
@@ -303,8 +330,15 @@ h1{font-size:20px;color:var(--text-strong);margin:0 0 12px}
 h2{font-size:16px;color:var(--text-strong);margin:16px 0 8px}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-#chat{width:1214px;height:382px;max-width:100%;overflow-y:auto;background:var(--bg-weak);
+.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1480px}
+#chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px}
+#stats{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
+  border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+#stats h2{margin:0 0 8px;font-size:14px}
+#stats dl{display:grid;grid-template-columns:1fr auto;gap:6px 10px;margin:0}
+#stats dt{color:var(--text-weak)}
+#stats dd{margin:0;color:var(--text-strong);text-align:right;font-variant-numeric:tabular-nums}
 .msg{padding:8px 0;border-top:1px solid var(--border-weak)}
 .msg:first-child{border-top:0}
 .msg strong{color:var(--text-strong)}
@@ -340,6 +374,7 @@ button:hover{background:hsl(62,100%,82%)}
 <?php else: ?>
 <p><a href="?logout=1">Log out</a></p>
 <h1>Chat</h1>
+<div class="chat-row">
 <div id="chat">
 <?php if ($history === []): ?>
 <p class="empty"><em>No messages yet. Chat history is kept until you reload the page.</em></p>
@@ -355,6 +390,21 @@ button:hover{background:hsl(62,100%,82%)}
 </div>
 <?php endforeach; ?>
 <?php endif; ?>
+</div>
+<aside id="stats">
+<h2>Request stats</h2>
+<?php if ($stats === null): ?>
+<p class="empty"><em>Send a message to see token usage and response time.</em></p>
+<?php else: ?>
+<dl>
+<dt>Engine</dt><dd><?= h((string)($stats['engine'] ?? '')) ?></dd>
+<dt>Request tokens</dt><dd><?= ($stats['prompt_tokens'] ?? null) === null ? 'n/a' : (int)$stats['prompt_tokens'] ?></dd>
+<dt>Answer tokens</dt><dd><?= ($stats['completion_tokens'] ?? null) === null ? 'n/a' : (int)$stats['completion_tokens'] ?></dd>
+<dt>Total tokens</dt><dd><?= ($stats['total_tokens'] ?? null) === null ? 'n/a' : (int)$stats['total_tokens'] ?></dd>
+<dt>Response time</dt><dd><?= number_format((float)($stats['seconds'] ?? 0), 2) ?> s</dd>
+</dl>
+<?php endif; ?>
+</aside>
 </div>
 <h2>Ask</h2>
 <form method="post" action="">
