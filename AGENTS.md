@@ -15,6 +15,7 @@
   - `deepseek-v4.1-flash` → DeepSeek V4.1 Flash, OpenCode Go (`$100`/month included limit).
   - `mimo-v2.6-flash` → MiMo V2.6 Flash, OpenCode Go (`$60`/month included limit).
   - All three use `https://opencode.ai/inference/go/openai/v1/chat/completions` (OpenAI-compatible) and are included in the Go subscription (verified answering from the host with history).
+  - MiMo V2.6 Flash limits (from the Go models endpoint metadata): context 1,048,576 tokens, output 131,072 tokens. It is slow for long answers (~30 tokens/s): a 7,040-token completion took ~218s, so a 60s timeout looks like an "API error". `timeout` in `config.php` is 300s and `set_time_limit(timeout + 30)` runs before the call; pass `max_tokens` to cap generation time.
 - Provider caveats verified from this host (Russia):
   - **Zen free models** (`flint-40b-free`, `glm-5.3-flash-free`, `nemotron-*`, etc.) are rejected for non-OpenCode clients with HTTP 429 `FreeUsageLimitError`. Docs: "Free-tier chat models require OpenCode; use paid models or Go from other clients." The bundled OpenCode CLI can use them, the web app cannot.
   - `jev-1.13-free` is **not a chat model**: it is a TypeSafe "System One" endpoint (`/inference/systemone/v1/systemone`) that takes `state` + typed `questions` and returns values/probabilities, not `choices[].message.content`. Do not add it to a chat UI.
@@ -30,7 +31,7 @@
   - `ask_ai()` sends `Authorization: Bearer <key>`, a custom `User-Agent`, and `x-opencode-session` (required; without it Go returns HTTP 400 `MissingSessionID`).
   - Request body: `{model, messages}` where `messages` is the full session conversation, plus optional `stop` (array), `max_tokens` (int), and `reasoning: {effort: "low"|"medium"|"high"}`. Verified against Go (`reasoning_effort` also works, but the app uses the nested form).
   - The API can return `message.content: null` (stop sequence removed the whole answer, or the token limit was hit). The app treats that as an empty answer and shows a note; do not treat it as an API error.
-- Settings: `config.php` returns `key`, `default_engine`, `timeout`, `auth` (no per-app `url`/`model`; those live in `ENGINES`). It is git-ignored and must be uploaded to the host separately. `config.example.php` is the committed template. The app shows "not configured" if AI values are missing; a login always fails if `auth` is missing.
+- Settings: `config.php` returns `key`, `default_engine`, `timeout`, `auth` (no per-app `url`/`model`; those live in `ENGINES`). `timeout` is the cURL timeout in seconds (currently 300; long MiMo answers can take 3-4 minutes). The app calls `set_time_limit(timeout + 30)` before the request. If cURL fails, the error shows the cURL errno and message; a timeout gets a dedicated hint about raising `timeout` or lowering Max tokens. It is git-ignored and must be uploaded to the host separately. `config.example.php` is the committed template. The app shows "not configured" if AI values are missing; a login always fails if `auth` is missing.
 - `config.php` has no output, so requesting it directly returns an empty page. Keep it free of closing `?>` and stray whitespace.
 
 ## Deployment (FTP)

@@ -75,11 +75,19 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
     ]);
     $body = curl_exec($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $errno = curl_errno($ch);
+    $curlError = curl_error($ch);
     curl_close($ch);
     $duration = microtime(true) - $startedAt;
 
     if ($body === false) {
-        throw new RuntimeException('AI API request failed.');
+        if ($errno === CURLE_OPERATION_TIMEDOUT) {
+            throw new RuntimeException(
+                'AI API request timed out after ' . (int)($cfg['timeout'] ?? 60)
+                . ' seconds. The model was still generating: raise "timeout" in config.php or lower Max tokens.'
+            );
+        }
+        throw new RuntimeException('AI API request failed (' . $errno . '): ' . $curlError);
     }
     if ($status < 200 || $status >= 300) {
         $detail = '';
@@ -271,6 +279,10 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             if (count($conversation) > MAX_HISTORY_MESSAGES) {
                 $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
             }
+
+            // Long answers can take minutes to generate (MiMo is ~30 tokens/s), so do not let
+            // PHP's default execution limit kill the request before cURL's own timeout.
+            @set_time_limit((int)($cfg['timeout'] ?? 60) + 30);
 
             $result = ask_ai($conversation, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
