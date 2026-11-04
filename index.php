@@ -13,22 +13,23 @@ const MAX_TOKENS_LIMIT = 32768;
 const REASONING_EFFORTS = ['low', 'medium', 'high'];
 const MAX_HISTORY_MESSAGES = 20;
 
-// Selectable engines. The URL differs per provider: OpenCode Go vs OpenCode Zen.
+// Selectable engines. All three are included in the OpenCode Go subscription.
+// (Zen free models are only usable inside the OpenCode app, not from other clients.)
 const ENGINES = [
     'glm-5.3-flash' => [
         'label' => 'GLM-5.3-Flash',
         'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
         'model' => 'glm-5.3-flash',
     ],
-    'nemotron-3.5-lightning-free' => [
-        'label' => 'Nemotron 3.5 Lightning',
-        'url' => 'https://opencode.ai/inference/openai/v1/chat/completions',
-        'model' => 'nemotron-3.5-lightning-free',
-    ],
-    'beam-free' => [
-        'label' => 'Beam',
+    'deepseek-v4.1-flash' => [
+        'label' => 'DeepSeek V4.1 Flash',
         'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
-        'model' => 'beam-free',
+        'model' => 'deepseek-v4.1-flash',
+    ],
+    'mimo-v2.6-flash' => [
+        'label' => 'MiMo V2.6 Flash',
+        'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'model' => 'mimo-v2.6-flash',
     ],
 ];
 
