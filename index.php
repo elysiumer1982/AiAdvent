@@ -197,6 +197,8 @@ function parse_reasoning(string $raw): ?string
 
 function parse_temperature(string $raw, float $max): ?float
 {
+    // Accept both decimal separators (e.g. "0.7" and "0,7").
+    $raw = str_replace(',', '.', trim($raw));
     if ($raw === '') {
         return null;
     }
@@ -509,7 +511,7 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 </select>
 </label>
 <label id="temperature-label"<?= supports_temperature($engineId) ? '' : ' hidden' ?>>Temperature
-<input type="number" name="temperature" min="0" max="<?= h(temperature_limit_label(temperature_max($engineId))) ?>" step="any" placeholder="default (0-<?= h(temperature_limit_label(temperature_max($engineId))) ?>)" value="<?= h($temperatureRaw) ?>">
+<input type="text" name="temperature" inputmode="decimal" autocomplete="off" placeholder="default (0-<?= h(temperature_limit_label(temperature_max($engineId))) ?>)" value="<?= h($temperatureRaw) ?>">
 </label>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
@@ -538,8 +540,9 @@ if (eng && temp) {
     var tempInput = temp.querySelector('input');
     var max = opt ? opt.getAttribute('data-temperature-max') : '';
     if (tempInput && max) {
-      tempInput.max = max;
-      if (tempInput.value !== '' && Number(tempInput.value) > Number(max)) {
+      tempInput.setAttribute('data-max', max);
+      var value = Number(String(tempInput.value).replace(',', '.'));
+      if (tempInput.value !== '' && !isNaN(value) && value > Number(max)) {
         tempInput.value = max;
       }
     }
