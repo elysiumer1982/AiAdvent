@@ -20,11 +20,14 @@ const ENGINES = [
         'label' => 'GLM-5.3-Flash',
         'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
         'model' => 'glm-5.3-flash',
+        // Z.AI documents the supported temperature range as 0.0-1.0.
+        'temperature_max' => 1.0,
     ],
     'deepseek-v4.1-flash' => [
         'label' => 'DeepSeek V4.1 Flash',
         'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
         'model' => 'deepseek-v4.1-flash',
+        'temperature_max' => 2.0,
     ],
     'mimo-v2.6-flash' => [
         'label' => 'MiMo V2.6 Flash',
@@ -192,20 +195,32 @@ function parse_reasoning(string $raw): ?string
     return $value;
 }
 
-function parse_temperature(string $raw): ?float
+function parse_temperature(string $raw, float $max): ?float
 {
     if ($raw === '') {
         return null;
     }
-    if (!is_numeric($raw) || (float)$raw < 0 || (float)$raw > 2) {
-        throw new RuntimeException('Temperature must be a number between 0 and 2.');
+    if (!is_numeric($raw) || (float)$raw < 0 || (float)$raw > $max) {
+        throw new RuntimeException(
+            'Temperature must be a number between 0 and ' . temperature_limit_label($max) . '.'
+        );
     }
     return (float)$raw;
 }
 
 function supports_temperature(string $engineId): bool
 {
-    return str_starts_with($engineId, 'deepseek') || str_starts_with($engineId, 'glm-');
+    return isset(ENGINES[$engineId]['temperature_max']);
+}
+
+function temperature_max(string $engineId): float
+{
+    return (float)(ENGINES[$engineId]['temperature_max'] ?? 2.0);
+}
+
+function temperature_limit_label(float $max): string
+{
+    return rtrim(rtrim(number_format($max, 2, '.', ''), '0'), '.');
 }
 
 function resolve_engine_id(string $id, array $cfg): string
@@ -314,7 +329,9 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
             $reasoning = parse_reasoning($reasoningRaw);
-            $temperature = supports_temperature($engineId) ? parse_temperature($temperatureRaw) : null;
+            $temperature = supports_temperature($engineId)
+                ? parse_temperature($temperatureRaw, temperature_max($engineId))
+                : null;
 
             $conversation = $history;
             $conversation[] = ['role' => 'user', 'content' => $prompt];
@@ -487,12 +504,12 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <label>AI engine
 <select name="engine">
 <?php foreach (ENGINES as $id => $engine): ?>
-<option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
+<option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>" data-temperature-max="<?= supports_temperature($id) ? h(temperature_limit_label(temperature_max($id))) : '' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
 <?php endforeach; ?>
 </select>
 </label>
 <label id="temperature-label"<?= supports_temperature($engineId) ? '' : ' hidden' ?>>Temperature
-<input type="number" name="temperature" min="0" max="2" step="any" placeholder="default (0-2)" value="<?= h($temperatureRaw) ?>">
+<input type="number" name="temperature" min="0" max="<?= h(temperature_limit_label(temperature_max($engineId))) ?>" step="any" placeholder="default (0-<?= h(temperature_limit_label(temperature_max($engineId))) ?>)" value="<?= h($temperatureRaw) ?>">
 </label>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
@@ -518,6 +535,14 @@ if (eng && temp) {
   var syncTemperature = function () {
     var opt = eng.options[eng.selectedIndex];
     temp.hidden = !opt || opt.getAttribute('data-temperature') !== '1';
+    var tempInput = temp.querySelector('input');
+    var max = opt ? opt.getAttribute('data-temperature-max') : '';
+    if (tempInput && max) {
+      tempInput.max = max;
+      if (tempInput.value !== '' && Number(tempInput.value) > Number(max)) {
+        tempInput.value = max;
+      }
+    }
   };
   eng.addEventListener('change', syncTemperature);
   syncTemperature();
