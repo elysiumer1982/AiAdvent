@@ -20,8 +20,8 @@ const ENGINES = [
         'label' => 'GLM-5.3-Flash',
         'url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
         'model' => 'glm-5.3-flash',
-        // Z.AI documents the supported temperature range as 0.0-1.0.
-        'temperature_max' => 1.0,
+        // UI allows 0-2 by request; note Z.AI documents 0.0-1.0 and high values degrade output.
+        'temperature_max' => 2.0,
     ],
     'deepseek-v4.1-flash' => [
         'label' => 'DeepSeek V4.1 Flash',
