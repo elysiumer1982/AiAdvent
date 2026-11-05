@@ -188,6 +188,11 @@ function parse_temperature(string $raw): ?float
     return (float)$raw;
 }
 
+function supports_temperature(string $engineId): bool
+{
+    return str_starts_with($engineId, 'deepseek') || str_starts_with($engineId, 'glm-');
+}
+
 function resolve_engine_id(string $id, array $cfg): string
 {
     if (isset(ENGINES[$id])) {
@@ -280,8 +285,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
         $_SESSION['engine'] = $engineId;
     }
 
-    // Temperature only applies to DeepSeek; remember the value across the redirect.
-    if (str_starts_with($engineId, 'deepseek')) {
+    // Temperature applies to GLM and DeepSeek; remember the value across the redirect.
+    if (supports_temperature($engineId)) {
         $_SESSION['temperature'] = $temperatureRaw;
     }
 
@@ -294,7 +299,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
             $reasoning = parse_reasoning($reasoningRaw);
-            $temperature = str_starts_with($engineId, 'deepseek') ? parse_temperature($temperatureRaw) : null;
+            $temperature = supports_temperature($engineId) ? parse_temperature($temperatureRaw) : null;
 
             $conversation = $history;
             $conversation[] = ['role' => 'user', 'content' => $prompt];
@@ -448,11 +453,11 @@ button:hover{background:hsl(62,100%,82%)}
 <label>AI engine
 <select name="engine">
 <?php foreach (ENGINES as $id => $engine): ?>
-<option value="<?= h($id) ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
+<option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
 <?php endforeach; ?>
 </select>
 </label>
-<label id="temperature-label"<?= str_starts_with($engineId, 'deepseek') ? '' : ' hidden' ?>>Temperature
+<label id="temperature-label"<?= supports_temperature($engineId) ? '' : ' hidden' ?>>Temperature
 <input type="number" name="temperature" min="0" max="2" step="any" placeholder="default (0-2)" value="<?= h($temperatureRaw) ?>">
 </label>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
@@ -476,7 +481,8 @@ var eng = document.querySelector('select[name=engine]');
 var temp = document.getElementById('temperature-label');
 if (eng && temp) {
   var syncTemperature = function () {
-    temp.hidden = eng.value.indexOf('deepseek') !== 0;
+    var opt = eng.options[eng.selectedIndex];
+    temp.hidden = !opt || opt.getAttribute('data-temperature') !== '1';
   };
   eng.addEventListener('change', syncTemperature);
   syncTemperature();
