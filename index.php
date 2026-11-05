@@ -423,6 +423,7 @@ button{background:var(--accent);color:var(--accent-text);border:0;border-radius:
 button:hover{background:hsl(62,100%,82%)}
 button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:var(--accent)}
 .error{color:var(--danger);margin:8px 0 0}
+.status{color:var(--text-weak);margin-left:8px}
 </style>
 </head>
 <body>
@@ -503,6 +504,7 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 </select>
 </label>
 <button type="submit">Send</button>
+<span id="send-status" class="status" role="status"></span>
 </form>
 <?php if ($error !== null): ?>
 <p class="error"><?= h($error) ?></p>
@@ -524,14 +526,26 @@ var askTextarea = document.querySelector('textarea[name=text]');
 var askForm = askTextarea ? askTextarea.form : null;
 var sendButton = askForm ? askForm.querySelector('button[type=submit]') : null;
 if (askForm && sendButton) {
+  var sendStatus = document.getElementById('send-status');
+  var timer = null;
   askForm.addEventListener('submit', function () {
     sendButton.disabled = true;
     sendButton.textContent = 'Waiting…';
+    if (sendStatus) {
+      var model = eng && eng.options[eng.selectedIndex] ? eng.options[eng.selectedIndex].textContent : 'the model';
+      var started = Date.now();
+      sendStatus.textContent = 'Waiting for ' + model + '…';
+      timer = setInterval(function () {
+        sendStatus.textContent = 'Waiting for ' + model + '… ' + Math.floor((Date.now() - started) / 1000) + 's';
+      }, 1000);
+    }
   });
   // Reset when the next page is shown (including back/forward restores).
   window.addEventListener('pageshow', function () {
     sendButton.disabled = false;
     sendButton.textContent = 'Send';
+    if (timer) { clearInterval(timer); timer = null; }
+    if (sendStatus) { sendStatus.textContent = ''; }
   });
 }
 </script>
