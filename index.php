@@ -41,7 +41,14 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
 
     $request = [
         'model' => $engine['model'],
-        'messages' => array_values($messages),
+        'messages' => array_map(
+            static fn(array $m): array => [
+                'role' => (string)($m['role'] ?? 'user'),
+                // Never send stored reasoning back: it is display-only and not part of the conversation.
+                'content' => (string)($m['content'] ?? ''),
+            ],
+            array_values(array_filter($messages, 'is_array'))
+        ),
     ];
     if (!empty($opts['stop'])) {
         $request['stop'] = array_values($opts['stop']);
@@ -117,9 +124,17 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
 
     // Token counts come from the OpenAI-compatible `usage` object; keep it for the stats panel.
     $usage = $data['usage'] ?? null;
+    // Models expose their reasoning separately; it is display-only and never resent.
+    $reasoning = $data['choices'][0]['message']['reasoning_content']
+        ?? $data['choices'][0]['message']['reasoning']
+        ?? '';
+    if (!is_string($reasoning)) {
+        $reasoning = '';
+    }
 
     return [
         'content' => $content,
+        'reasoning' => $reasoning,
         'usage' => is_array($usage) ? $usage : [],
         'duration' => $duration,
     ];
@@ -319,8 +334,14 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             ]);
             $answer = $result['content'];
             $usage = $result['usage'];
+            $reasoning = $result['reasoning'];
 
-            $conversation[] = ['role' => 'assistant', 'content' => $answer];
+            $conversation[] = [
+                'role' => 'assistant',
+                'content' => $answer,
+                'reasoning' => $reasoning,
+                'reasoning_tokens' => token_count($usage['completion_tokens_details']['reasoning_tokens'] ?? null),
+            ];
             if (count($conversation) > MAX_HISTORY_MESSAGES) {
                 $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
             }
@@ -385,6 +406,9 @@ a:hover{text-decoration:underline}
 .msg.user strong{color:var(--accent)}
 .msg .text{white-space:pre-wrap;color:var(--text)}
 .empty{color:var(--text-weak);margin:0}
+details.think{margin:6px 0}
+details.think summary{cursor:pointer;color:var(--text-weak)}
+details.think .text{border-left:2px solid var(--border);padding-left:8px;margin-top:4px;color:var(--text-weak)}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
 [hidden]{display:none !important}
@@ -424,6 +448,14 @@ button:hover{background:hsl(62,100%,82%)}
 <?php if (!is_array($message)) { continue; } ?>
 <div class="msg <?= ($message['role'] ?? '') === 'user' ? 'user' : 'ai' ?>">
 <strong><?= ($message['role'] ?? '') === 'user' ? 'You' : 'AI' ?>:</strong>
+<?php $thinking = ($message['role'] ?? '') === 'assistant' ? (string)($message['reasoning'] ?? '') : ''; ?>
+<?php if ($thinking !== ''): ?>
+<?php $thinkingTokens = $message['reasoning_tokens'] ?? null; ?>
+<details class="think" open>
+<summary>Thinking<?= $thinkingTokens === null ? '' : ' (' . (int)$thinkingTokens . ' tokens)' ?></summary>
+<div class="text"><?= h($thinking) ?></div>
+</details>
+<?php endif; ?>
 <div class="text"><?= h((string)($message['content'] ?? '')) ?></div>
 <?php if (($message['role'] ?? '') === 'assistant' && ($message['content'] ?? '') === ''): ?>
 <p class="empty"><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
