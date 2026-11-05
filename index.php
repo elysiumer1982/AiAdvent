@@ -421,6 +421,7 @@ input[name=stop]{width:420px;max-width:100%}
 button{background:var(--accent);color:var(--accent-text);border:0;border-radius:5px;
   padding:8px 18px;font:inherit;font-weight:600;cursor:pointer}
 button:hover{background:hsl(62,100%,82%)}
+button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:var(--accent)}
 .error{color:var(--danger);margin:8px 0 0}
 </style>
 </head>
@@ -518,6 +519,20 @@ if (eng && temp) {
   };
   eng.addEventListener('change', syncTemperature);
   syncTemperature();
+}
+var askTextarea = document.querySelector('textarea[name=text]');
+var askForm = askTextarea ? askTextarea.form : null;
+var sendButton = askForm ? askForm.querySelector('button[type=submit]') : null;
+if (askForm && sendButton) {
+  askForm.addEventListener('submit', function () {
+    sendButton.disabled = true;
+    sendButton.textContent = 'Waiting…';
+  });
+  // Reset when the next page is shown (including back/forward restores).
+  window.addEventListener('pageshow', function () {
+    sendButton.disabled = false;
+    sendButton.textContent = 'Send';
+  });
 }
 </script>
 <?php endif; ?>
