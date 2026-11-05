@@ -52,6 +52,9 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
     if (!empty($opts['reasoning'])) {
         $request['reasoning'] = ['effort' => $opts['reasoning']];
     }
+    if (isset($opts['temperature'])) {
+        $request['temperature'] = (float)$opts['temperature'];
+    }
 
     $payload = json_encode($request, JSON_UNESCAPED_UNICODE);
     if ($payload === false) {
@@ -174,6 +177,17 @@ function parse_reasoning(string $raw): ?string
     return $value;
 }
 
+function parse_temperature(string $raw): ?float
+{
+    if ($raw === '') {
+        return null;
+    }
+    if (!is_numeric($raw) || (float)$raw < 0 || (float)$raw > 2) {
+        throw new RuntimeException('Temperature must be a number between 0 and 2.');
+    }
+    return (float)$raw;
+}
+
 function resolve_engine_id(string $id, array $cfg): string
 {
     if (isset(ENGINES[$id])) {
@@ -248,6 +262,7 @@ $prompt = '';
 $stopRaw = '';
 $maxTokensRaw = '';
 $reasoningRaw = '';
+$temperatureRaw = (string)($_SESSION['temperature'] ?? '');
 $error = null;
 
 if ($isPost && $loggedIn && isset($_POST['text'])) {
@@ -255,6 +270,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $stopRaw = trim((string)($_POST['stop'] ?? ''));
     $maxTokensRaw = trim((string)($_POST['max_tokens'] ?? ''));
     $reasoningRaw = trim((string)($_POST['reasoning'] ?? ''));
+    $temperatureRaw = trim((string)($_POST['temperature'] ?? ''));
     $engineRaw = trim((string)($_POST['engine'] ?? ''));
 
     if ($engineRaw !== '' && !isset(ENGINES[$engineRaw])) {
@@ -262,6 +278,11 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     } elseif ($engineRaw !== '') {
         $engineId = $engineRaw;
         $_SESSION['engine'] = $engineId;
+    }
+
+    // Temperature only applies to DeepSeek; remember the value across the redirect.
+    if (str_starts_with($engineId, 'deepseek')) {
+        $_SESSION['temperature'] = $temperatureRaw;
     }
 
     if ($error === null && $prompt === '') {
@@ -273,6 +294,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $stop = parse_stop($stopRaw);
             $maxTokens = parse_max_tokens($maxTokensRaw);
             $reasoning = parse_reasoning($reasoningRaw);
+            $temperature = str_starts_with($engineId, 'deepseek') ? parse_temperature($temperatureRaw) : null;
 
             $conversation = $history;
             $conversation[] = ['role' => 'user', 'content' => $prompt];
@@ -288,6 +310,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
+                'temperature' => $temperature,
             ]);
             $answer = $result['content'];
             $usage = $result['usage'];
@@ -359,6 +382,7 @@ a:hover{text-decoration:underline}
 .empty{color:var(--text-weak);margin:0}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
+[hidden]{display:none !important}
 textarea,input,select{background:var(--bg-weak);color:var(--text-strong);
   border:1px solid var(--border);border-radius:5px;padding:6px 8px;font:inherit}
 textarea{width:1214px;height:382px;max-width:100%;resize:vertical}
@@ -428,6 +452,9 @@ button:hover{background:hsl(62,100%,82%)}
 <?php endforeach; ?>
 </select>
 </label>
+<label id="temperature-label"<?= str_starts_with($engineId, 'deepseek') ? '' : ' hidden' ?>>Temperature
+<input type="number" name="temperature" min="0" max="2" step="any" placeholder="default (0-2)" value="<?= h($temperatureRaw) ?>">
+</label>
 <label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
 <label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
 <label>Reasoning effort
@@ -445,6 +472,15 @@ button:hover{background:hsl(62,100%,82%)}
 <script>
 var c = document.getElementById('chat');
 if (c) { c.scrollTop = c.scrollHeight; }
+var eng = document.querySelector('select[name=engine]');
+var temp = document.getElementById('temperature-label');
+if (eng && temp) {
+  var syncTemperature = function () {
+    temp.hidden = eng.value.indexOf('deepseek') !== 0;
+  };
+  eng.addEventListener('change', syncTemperature);
+  syncTemperature();
+}
 </script>
 <?php endif; ?>
 </body>
