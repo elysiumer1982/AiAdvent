@@ -2,8 +2,9 @@
 declare(strict_types=1);
 
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
-// The conversation is kept in the PHP session and sent to the API with every message.
-// It survives the redirect after a message but is cleared on a normal page reload.
+// The full conversation is stored on disk and never truncated: outside the web root when
+// possible (../ai-data/), otherwise in data/ behind a PHP stub. Each request sends the last
+// 100 messages plus a rolling summary of everything older.
 // Settings and login credentials come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 65536;
@@ -11,7 +12,27 @@ const MAX_STOP_SEQUENCES = 4;
 const MAX_STOP_CHARS = 64;
 const MAX_TOKENS_LIMIT = 32768;
 const REASONING_EFFORTS = ['low', 'medium', 'high'];
-const MAX_HISTORY_MESSAGES = 20;
+const CONTEXT_WINDOW_MESSAGES = 100;
+const SUMMARY_MAX_TOKENS = 1400;
+const SUMMARY_TRANSCRIPT_MAX_CHARS = 60000;
+const SUMMARY_MESSAGE_MAX_CHARS = 4000;
+
+// The transcript file is a PHP stub so a direct request cannot dump JSON, even if the
+// preferred location outside the document root is unavailable.
+const STORAGE_GUARD = "<?php http_response_code(403); exit; ?>\n";
+
+const SUMMARY_INSTRUCTION = <<<'TXT'
+You maintain a running summary of a long chat about a web application.
+You receive the current summary and the messages that just fell out of the recent window.
+Merge them into one updated summary.
+
+Focus on REQUIREMENTS: how the app should work - features, UI behaviour, defaults, limits,
+data handling, deployment and security decisions, and open questions.
+Keep concrete numbers, names and rules exactly. Keep other topics only when they change how the
+app should work. Drop small talk and one-off questions.
+
+Write concise bullet points, at most 350 words, in English. Output only the summary.
+TXT;
 
 // Selectable engines. All three are included in the OpenCode Go subscription.
 // (Zen free models are only usable inside the OpenCode app, not from other clients.)
@@ -141,6 +162,195 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
         'usage' => is_array($usage) ? $usage : [],
         'duration' => $duration,
     ];
+}
+
+function storage_dir(): string
+{
+    static $dir = null;
+    if ($dir !== null) {
+        return $dir;
+    }
+
+    // Preferred: one level above the document root, so the transcript cannot be downloaded.
+    $outside = dirname(__DIR__, 2) . '/ai-data';
+    if (@is_dir($outside) && @is_writable($outside)) {
+        $dir = $outside;
+        return $dir;
+    }
+    if (!@is_dir($outside) && @mkdir($outside, 0700, true) && @is_writable($outside)) {
+        $dir = $outside;
+        return $dir;
+    }
+
+    // Fallback: inside the app directory; the PHP stub guard blocks direct access.
+    $dir = __DIR__ . '/data';
+    return $dir;
+}
+
+function storage_path(): string
+{
+    return storage_dir() . '/chat.php';
+}
+
+// Returns the whole conversation plus the rolling summary and how many messages it covers.
+function load_state(): array
+{
+    $defaults = [
+        'messages' => [],
+        'summary' => '',
+        'summarized_upto' => 0,
+        'last_stats' => null,
+    ];
+
+    $path = storage_path();
+    if (!@is_file($path)) {
+        return $defaults;
+    }
+    $raw = @file_get_contents($path);
+    if (!is_string($raw)) {
+        return $defaults;
+    }
+    if (str_starts_with($raw, STORAGE_GUARD)) {
+        $raw = substr($raw, strlen(STORAGE_GUARD));
+    }
+    if (trim($raw) === '') {
+        return $defaults;
+    }
+    $data = json_decode($raw, true);
+    if (!is_array($data)) {
+        return $defaults;
+    }
+
+    $messages = [];
+    foreach ((array)($data['messages'] ?? []) as $message) {
+        if (!is_array($message)) {
+            continue;
+        }
+        $role = $message['role'] ?? null;
+        $content = $message['content'] ?? null;
+        if (!is_string($role) || !is_string($content)) {
+            continue;
+        }
+        $messages[] = $message;
+    }
+
+    $upto = $data['summarized_upto'] ?? 0;
+    if (!is_int($upto)) {
+        $upto = 0;
+    }
+
+    return [
+        'messages' => $messages,
+        'summary' => is_string($data['summary'] ?? null) ? $data['summary'] : '',
+        'summarized_upto' => max(0, min($upto, count($messages))),
+        'last_stats' => is_array($data['last_stats'] ?? null) ? $data['last_stats'] : null,
+    ];
+}
+
+function save_state(array $state): void
+{
+    $dir = storage_dir();
+    if (!@is_dir($dir) && !@mkdir($dir, 0700, true) && !@is_dir($dir)) {
+        throw new RuntimeException('Cannot create the context directory on the server.');
+    }
+
+    $json = json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if (!is_string($json)) {
+        throw new RuntimeException('Cannot encode the context file.');
+    }
+    $json = STORAGE_GUARD . $json;
+
+    $path = storage_path();
+    $handle = @fopen($path, 'c+');
+    if ($handle === false) {
+        throw new RuntimeException('Cannot open the context file for writing.');
+    }
+    try {
+        if (!flock($handle, LOCK_EX)) {
+            throw new RuntimeException('Cannot lock the context file.');
+        }
+        ftruncate($handle, 0);
+        rewind($handle);
+        if (fwrite($handle, $json) === false) {
+            throw new RuntimeException('Cannot write the context file.');
+        }
+        fflush($handle);
+        flock($handle, LOCK_UN);
+    } finally {
+        fclose($handle);
+    }
+    if (function_exists('chmod')) {
+        @chmod($path, 0600);
+    }
+}
+
+function text_cut(string $s, int $max): string
+{
+    if (text_length($s) <= $max) {
+        return $s;
+    }
+    return function_exists('mb_substr') ? mb_substr($s, 0, $max, 'UTF-8') : substr($s, 0, $max);
+}
+
+function summary_transcript(array $messages): string
+{
+    $parts = [];
+    $budget = SUMMARY_TRANSCRIPT_MAX_CHARS;
+    foreach ($messages as $message) {
+        $content = trim((string)($message['content'] ?? ''));
+        if ($content === '') {
+            continue;
+        }
+        $content = text_cut($content, SUMMARY_MESSAGE_MAX_CHARS);
+        $role = ($message['role'] ?? '') === 'assistant' ? 'Assistant' : 'User';
+        $chunk = $role . ': ' . $content . "\n\n";
+        if (text_length($chunk) > $budget) {
+            $parts[] = "[... older messages truncated ...]\n\n";
+            break;
+        }
+        $parts[] = $chunk;
+        $budget -= text_length($chunk);
+    }
+    return implode('', $parts);
+}
+
+// Merges messages that aged out of the window into the rolling summary.
+// Returns the new summary, or null when the summarizer call failed.
+function update_summary(string $summary, array $messages, array $cfg, array $engine): ?string
+{
+    $transcript = summary_transcript($messages);
+    if ($transcript === '') {
+        return $summary;
+    }
+
+    $prompt = "CURRENT SUMMARY:\n"
+        . ($summary !== '' ? $summary : '(empty)')
+        . "\n\nMESSAGES TO ADD:\n"
+        . $transcript;
+
+    try {
+        $result = ask_ai([
+            ['role' => 'system', 'content' => SUMMARY_INSTRUCTION],
+            ['role' => 'user', 'content' => $prompt],
+        ], $cfg, $engine, ['max_tokens' => SUMMARY_MAX_TOKENS]);
+    } catch (RuntimeException $e) {
+        error_log('Summary update failed: ' . $e->getMessage());
+        return null;
+    }
+
+    $updated = trim($result['content']);
+    return $updated === '' ? null : $updated;
+}
+
+function human_bytes(float $bytes): string
+{
+    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    $unit = 0;
+    while ($bytes >= 1024 && $unit < count($units) - 1) {
+        $bytes /= 1024;
+        $unit++;
+    }
+    return number_format($bytes, $unit === 0 ? 0 : 1, '.', ' ') . ' ' . $units[$unit];
 }
 
 function token_count($value): ?int
@@ -278,22 +488,10 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
     $loginError = 'Invalid login or password.';
 }
 
-$history = (isset($_SESSION['messages']) && is_array($_SESSION['messages'])) ? $_SESSION['messages'] : [];
+$state = load_state();
+$history = $state['messages'];
+$stats = $state['last_stats'];
 $engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
-$stats = (isset($_SESSION['stats']) && is_array($_SESSION['stats'])) ? $_SESSION['stats'] : null;
-
-// Keep history only for the GET that follows a submitted message; drop it on any other load,
-// which is what makes the chat reset when the page is reloaded.
-if (!$isPost) {
-    if (!empty($_SESSION['prg'])) {
-        unset($_SESSION['prg']);
-    } else {
-        $history = [];
-        $_SESSION['messages'] = [];
-        $stats = null;
-        unset($_SESSION['stats']);
-    }
-}
 
 $prompt = '';
 $stopRaw = '';
@@ -337,15 +535,56 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
 
             $conversation = $history;
             $conversation[] = ['role' => 'user', 'content' => $prompt];
-            if (count($conversation) > MAX_HISTORY_MESSAGES) {
-                $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
+
+            // Long answers can take minutes to generate (MiMo is ~30 tokens/s), and a summary
+            // update may add a second API call. Do not let PHP's default limit kill the request
+            // before cURL's own timeout.
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(2 * (int)($cfg['timeout'] ?? 60) + 60);
             }
 
-            // Long answers can take minutes to generate (MiMo is ~30 tokens/s), so do not let
-            // PHP's default execution limit kill the request before cURL's own timeout.
-            @set_time_limit((int)($cfg['timeout'] ?? 60) + 30);
+            // Everything older than the last CONTEXT_WINDOW_MESSAGES belongs in the rolling
+            // summary. Fold in whatever has aged out and is not summarized yet.
+            $total = count($conversation);
+            $cutoff = max(0, $total - CONTEXT_WINDOW_MESSAGES);
+            $summary = (string)$state['summary'];
+            $summarizedUpto = (int)$state['summarized_upto'];
+            $summarySeconds = 0.0;
+            if ($cutoff > $summarizedUpto) {
+                $older = array_slice($conversation, $summarizedUpto, $cutoff - $summarizedUpto);
+                $summaryStarted = microtime(true);
+                $updated = update_summary($summary, $older, $cfg, ENGINES[$engineId]);
+                $summarySeconds = microtime(true) - $summaryStarted;
+                if ($updated !== null) {
+                    $summary = $updated;
+                    $summarizedUpto = $cutoff;
+                    $state['summary'] = $summary;
+                    $state['summarized_upto'] = $summarizedUpto;
+                    // Persist the summary even if the main request fails later.
+                    try {
+                        save_state($state);
+                    } catch (RuntimeException $e) {
+                        error_log('Cannot save summary: ' . $e->getMessage());
+                    }
+                }
+            }
 
-            $result = ask_ai($conversation, $cfg, ENGINES[$engineId], [
+            // Send the rolling summary plus the recent window. If a summary update failed,
+            // start at summarized_upto so no message is silently dropped.
+            $windowStart = max(0, min($cutoff, $summarizedUpto));
+            $apiMessages = [];
+            if ($summary !== '') {
+                $apiMessages[] = [
+                    'role' => 'system',
+                    'content' => 'Summary of the earlier conversation (before the last '
+                        . CONTEXT_WINDOW_MESSAGES . " messages). Use it as context; do not repeat it verbatim.\n\n"
+                        . $summary,
+                ];
+            }
+            $apiMessages = array_merge($apiMessages, array_slice($conversation, $windowStart));
+            $contextMessages = $total - $windowStart;
+
+            $result = ask_ai($apiMessages, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
@@ -361,26 +600,37 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'reasoning' => $reasoning,
                 'reasoning_tokens' => token_count($usage['completion_tokens_details']['reasoning_tokens'] ?? null),
             ];
-            if (count($conversation) > MAX_HISTORY_MESSAGES) {
-                $conversation = array_slice($conversation, -MAX_HISTORY_MESSAGES);
-            }
-            $_SESSION['messages'] = $conversation;
-            $_SESSION['stats'] = [
+            $state['messages'] = $conversation;
+            $state['last_stats'] = [
                 'engine' => ENGINES[$engineId]['label'],
                 'prompt_tokens' => token_count($usage['prompt_tokens'] ?? null),
                 'completion_tokens' => token_count($usage['completion_tokens'] ?? null),
                 'total_tokens' => token_count($usage['total_tokens'] ?? null),
                 'seconds' => $result['duration'],
+                'context_messages' => $contextMessages,
+                'summary_chars' => $summary !== '' ? text_length($summary) : 0,
+                'summary_seconds' => $summarySeconds,
             ];
-            $_SESSION['prg'] = true;
+            save_state($state);
 
-            // Redirect so a reload does not resubmit the message (and does clear the chat).
+            // Redirect so a reload does not resubmit the message; the chat itself persists.
             header('Location: ./', true, 303);
             exit;
         } catch (RuntimeException $e) {
             $error = $e->getMessage();
         }
     }
+}
+
+$diskFree = function_exists('disk_free_space') ? @disk_free_space(__DIR__) : false;
+$diskTotal = function_exists('disk_total_space') ? @disk_total_space(__DIR__) : false;
+$diskText = 'Disk free: n/a';
+$diskLow = false;
+if ($diskFree !== false && $diskTotal !== false && $diskTotal > 0) {
+    $diskLow = ($diskFree / $diskTotal) < 0.10;
+    $diskText = 'Disk free: ' . human_bytes((float)$diskFree)
+        . ' of ' . human_bytes((float)$diskTotal)
+        . ' (' . number_format($diskFree / $diskTotal * 100, 0) . '%)';
 }
 
 header('Content-Type: text/html; charset=utf-8');
@@ -443,9 +693,17 @@ button:hover{background:hsl(62,100%,82%)}
 button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:var(--accent)}
 .error{color:var(--danger);margin:8px 0 0}
 .status{color:var(--text-weak);margin-left:8px}
+.topbar{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin:0 0 10px;
+  font-size:13px;color:var(--text-weak)}
+.disk{font-variant-numeric:tabular-nums;text-align:right}
+.disk.low{color:var(--danger)}
 </style>
 </head>
 <body>
+<div class="topbar">
+<?php if ($loggedIn): ?><a href="?logout=1">Log out</a><?php else: ?><span></span><?php endif; ?>
+<span class="disk<?= $diskLow ? ' low' : '' ?>"><?= h($diskText) ?></span>
+</div>
 <?php if (!$loggedIn): ?>
 <h1>Login</h1>
 <form method="post" action="">
@@ -458,12 +716,11 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <p class="error"><?= h($loginError) ?></p>
 <?php endif; ?>
 <?php else: ?>
-<p><a href="?logout=1">Log out</a></p>
 <h1>Chat</h1>
 <div class="chat-row">
 <div id="chat">
 <?php if ($history === []): ?>
-<p class="empty"><em>No messages yet. Chat history is kept until you reload the page.</em></p>
+<p class="empty"><em>No messages yet. The conversation is stored on the server and kept across reloads.</em></p>
 <?php else: ?>
 <?php foreach ($history as $message): ?>
 <?php if (!is_array($message)) { continue; } ?>
@@ -495,6 +752,11 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <dt>Request tokens</dt><dd><?= ($stats['prompt_tokens'] ?? null) === null ? 'n/a' : (int)$stats['prompt_tokens'] ?></dd>
 <dt>Answer tokens</dt><dd><?= ($stats['completion_tokens'] ?? null) === null ? 'n/a' : (int)$stats['completion_tokens'] ?></dd>
 <dt>Total tokens</dt><dd><?= ($stats['total_tokens'] ?? null) === null ? 'n/a' : (int)$stats['total_tokens'] ?></dd>
+<dt>Context messages</dt><dd><?= ($stats['context_messages'] ?? null) === null ? 'n/a' : (int)$stats['context_messages'] ?></dd>
+<dt>Summary</dt><dd><?= empty($stats['summary_chars']) ? 'none' : (int)$stats['summary_chars'] . ' chars' ?></dd>
+<?php if (($stats['summary_seconds'] ?? 0) > 0): ?>
+<dt>Summary update</dt><dd><?= number_format((float)$stats['summary_seconds'], 2) ?> s</dd>
+<?php endif; ?>
 <dt>Response time</dt><dd><?= number_format((float)($stats['seconds'] ?? 0), 2) ?> s</dd>
 </dl>
 <?php endif; ?>
