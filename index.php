@@ -16,6 +16,19 @@ const CONTEXT_WINDOW_MESSAGES = 100;
 const SUMMARY_MAX_TOKENS = 1400;
 const SUMMARY_TRANSCRIPT_MAX_CHARS = 60000;
 const SUMMARY_MESSAGE_MAX_CHARS = 4000;
+const MAX_TOOL_ROUNDS = 4;
+const TOOL_EXCERPT_CHARS = 600;
+
+const TOOL_SYSTEM_PROMPT = <<<'TXT'
+LOCAL TOOLS
+You can call the following local tools, and you should prefer them over guessing when they are relevant:
+- find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the rolling summary) for the answer to an earlier task or question.
+- get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
+- random_int: generate a cryptographically secure random integer between min and max (inclusive).
+
+Use a tool whenever the answer depends on the full history, the current date/time, or a random number. Call the tool instead of guessing; never invent a time, a random number, or a remembered fact that a tool can provide. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
+Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
+TXT;
 
 // The transcript file is a PHP stub so a direct request cannot dump JSON, even if the
 // preferred location outside the document root is unavailable.
@@ -65,15 +78,33 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
 
     $request = [
         'model' => $engine['model'],
-        'messages' => array_map(
-            static fn(array $m): array => [
-                'role' => (string)($m['role'] ?? 'user'),
+        'messages' => (static function (array $messages): array {
+            $clean = [];
+            foreach ($messages as $message) {
+                if (!is_array($message)) {
+                    continue;
+                }
+                $role = (string)($message['role'] ?? 'user');
                 // Never send stored reasoning back: it is display-only and not part of the conversation.
-                'content' => (string)($m['content'] ?? ''),
-            ],
-            array_values(array_filter($messages, 'is_array'))
-        ),
+                $entry = ['role' => $role, 'content' => (string)($message['content'] ?? '')];
+                if ($role === 'assistant' && !empty($message['tool_calls']) && is_array($message['tool_calls'])) {
+                    $entry['tool_calls'] = $message['tool_calls'];
+                }
+                if ($role === 'tool') {
+                    $entry['tool_call_id'] = (string)($message['tool_call_id'] ?? '');
+                    if (!empty($message['name'])) {
+                        $entry['name'] = (string)$message['name'];
+                    }
+                }
+                $clean[] = $entry;
+            }
+            return $clean;
+        })($messages),
     ];
+    if (!empty($opts['tools']) && is_array($opts['tools'])) {
+        $request['tools'] = array_values($opts['tools']);
+        $request['tool_choice'] = $opts['tool_choice'] ?? 'auto';
+    }
     if (!empty($opts['stop'])) {
         $request['stop'] = array_values($opts['stop']);
     }
@@ -156,12 +187,461 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
         $reasoning = '';
     }
 
+    $toolCalls = $data['choices'][0]['message']['tool_calls'] ?? [];
+    if (!is_array($toolCalls)) {
+        $toolCalls = [];
+    }
+
     return [
         'content' => $content,
         'reasoning' => $reasoning,
         'usage' => is_array($usage) ? $usage : [],
         'duration' => $duration,
+        'tool_calls' => array_values($toolCalls),
+        'finish_reason' => $data['choices'][0]['finish_reason'] ?? null,
     ];
+}
+
+function tool_definitions(): array
+{
+    return [
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'find_task_answer',
+                'description' => 'Search the ENTIRE stored conversation history, including messages older than the recent window and messages already folded into the rolling summary, for the answer to an earlier task or question. Returns the best matching messages with an excerpt.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'query' => [
+                            'type' => 'string',
+                            'description' => 'Keywords or a phrase describing the task, question, or answer to find.',
+                        ],
+                        'limit' => [
+                            'type' => 'integer',
+                            'description' => 'Maximum number of matches to return (1-10). Defaults to 5.',
+                            'minimum' => 1,
+                            'maximum' => 10,
+                        ],
+                    ],
+                    'required' => ['query'],
+                ],
+            ],
+        ],
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'get_current_time',
+                'description' => 'Get the current date and time in a specific IANA timezone. Use whenever the answer depends on the current date or time.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'timezone' => [
+                            'type' => 'string',
+                            'description' => 'IANA timezone name, for example Europe/Moscow or America/New_York. Defaults to UTC.',
+                        ],
+                    ],
+                ],
+            ],
+        ],
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'random_int',
+                'description' => 'Generate a cryptographically secure random integer between min and max (inclusive). Use when the user asks for a random number.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'min' => ['type' => 'integer', 'description' => 'Inclusive lower bound.'],
+                        'max' => ['type' => 'integer', 'description' => 'Inclusive upper bound.'],
+                    ],
+                    'required' => ['min', 'max'],
+                ],
+            ],
+        ],
+    ];
+}
+
+function text_lower(string $s): string
+{
+    return function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s);
+}
+
+function text_sub(string $s, int $start, ?int $length = null): string
+{
+    if (function_exists('mb_substr')) {
+        return $length === null
+            ? mb_substr($s, $start, null, 'UTF-8')
+            : mb_substr($s, $start, $length, 'UTF-8');
+    }
+    return $length === null ? substr($s, $start) : substr($s, $start, $length);
+}
+
+function text_pos(string $haystack, string $needle): int|false
+{
+    if ($needle === '') {
+        return false;
+    }
+    return function_exists('mb_strpos')
+        ? mb_strpos($haystack, $needle, 0, 'UTF-8')
+        : strpos($haystack, $needle);
+}
+
+function tool_int_arg($value): ?int
+{
+    if (is_int($value)) {
+        return $value;
+    }
+    if (is_float($value) && floor($value) === $value
+        && $value >= (float)PHP_INT_MIN && $value <= (float)PHP_INT_MAX) {
+        return (int)$value;
+    }
+    if (is_string($value)) {
+        $trimmed = trim($value);
+        if (preg_match('/^-?\d+$/', $trimmed) && strlen(ltrim($trimmed, '-')) <= 18) {
+            return (int)$trimmed;
+        }
+    }
+    return null;
+}
+
+function tool_find_task_answer(array $args, array $context): array
+{
+    $query = trim((string)($args['query'] ?? ''));
+    if ($query === '') {
+        return ['error' => 'The "query" parameter is required.'];
+    }
+
+    $limit = tool_int_arg($args['limit'] ?? 5);
+    if ($limit === null) {
+        $limit = 5;
+    }
+    $limit = max(1, min(10, $limit));
+
+    $messages = is_array($context['messages'] ?? null) ? $context['messages'] : [];
+    $summary = (string)($context['summary'] ?? '');
+    $upto = (int)($context['summarized_upto'] ?? 0);
+
+    $needle = text_lower($query);
+    $stopwords = [
+        'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'about', 'from', 'by',
+        'at', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'do', 'does', 'did', 'have', 'has',
+        'had', 'what', 'which', 'who', 'when', 'where', 'why', 'how', 'this', 'that', 'these', 'those',
+        'it', 'its', 'i', 'you', 'he', 'she', 'we', 'they', 'me', 'my', 'your', 'our', 'their',
+        'please', 'tell', 'show', 'find', 'search', 'answer', 'task', 'question', 'history', 'context',
+        'earlier', 'previous', 'again', 'can', 'could', 'would', 'should',
+        'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то', 'все', 'она',
+        'так', 'его', 'но', 'да', 'ты', 'к', 'у', 'же', 'вы', 'за', 'бы', 'по', 'только', 'ее',
+        'мне', 'было', 'вот', 'от', 'меня', 'еще', 'нет', 'о', 'из', 'ему', 'теперь', 'когда',
+        'даже', 'ну', 'ли', 'если', 'уже', 'или', 'ни', 'быть', 'был', 'него', 'до', 'вас', 'вам',
+        'там', 'потом', 'себя', 'ей', 'может', 'они', 'тут', 'где', 'есть', 'надо', 'ней', 'для',
+        'мы', 'тебя', 'их', 'чем', 'была', 'сам', 'чтоб', 'без', 'чего', 'раз', 'тоже', 'себе',
+        'под', 'будет', 'тогда', 'кто', 'этот', 'того', 'потому', 'этого', 'какой', 'какая',
+        'какое', 'здесь', 'этом', 'один', 'почти', 'мой', 'тем', 'чтобы', 'нее', 'сейчас', 'были',
+        'куда', 'зачем', 'всех', 'можно', 'при', 'после', 'над', 'больше', 'тот', 'через', 'эти',
+        'нас', 'про', 'всего', 'них', 'много', 'эту', 'моя', 'перед', 'том', 'такой', 'им', 'более',
+        'всегда', 'всю', 'между', 'скажи', 'ответ', 'задача', 'вопрос', 'найди', 'история', 'контекст',
+        'раньше', 'это', 'как',
+    ];
+
+    $terms = [];
+    foreach (preg_split('/[^\p{L}\p{N}]+/u', $needle, -1, PREG_SPLIT_NO_EMPTY) as $term) {
+        if (text_length($term) < 2 || in_array($term, $stopwords, true)) {
+            continue;
+        }
+        $terms[$term] = true;
+    }
+    $terms = array_keys($terms);
+    if ($terms === []) {
+        $terms = [$needle];
+    }
+
+    $matches = [];
+    foreach ($messages as $index => $message) {
+        if (!is_array($message)) {
+            continue;
+        }
+        $content = trim((string)($message['content'] ?? ''));
+        if ($content === '') {
+            continue;
+        }
+        $hay = text_lower($content);
+        $score = 0;
+        if (text_pos($hay, $needle) !== false) {
+            $score += 100;
+        }
+        foreach ($terms as $term) {
+            if (text_pos($hay, $term) !== false) {
+                $score += 10;
+            }
+        }
+        if ($score === 0) {
+            continue;
+        }
+
+        $pos = text_pos($hay, $needle);
+        if ($pos === false) {
+            foreach ($terms as $term) {
+                $found = text_pos($hay, $term);
+                if ($found !== false) {
+                    $pos = $found;
+                    break;
+                }
+            }
+        }
+        if ($pos === false) {
+            $pos = 0;
+        }
+
+        $start = max(0, $pos - 120);
+        $excerpt = text_sub($content, $start, TOOL_EXCERPT_CHARS);
+        if ($start > 0) {
+            $excerpt = '...' . $excerpt;
+        }
+        if ($start + TOOL_EXCERPT_CHARS < text_length($content)) {
+            $excerpt .= '...';
+        }
+
+        $matches[] = [
+            'index' => $index,
+            'role' => (string)($message['role'] ?? ''),
+            'in_summary' => $index < $upto,
+            'score' => $score,
+            'excerpt' => $excerpt,
+        ];
+    }
+
+    usort($matches, static function (array $a, array $b): int {
+        return ($b['score'] <=> $a['score']) ?: ($b['index'] <=> $a['index']);
+    });
+    $matches = array_slice($matches, 0, $limit);
+
+    return [
+        'query' => $query,
+        'total_messages' => count($messages),
+        'summarized_upto' => $upto,
+        'summary_available' => $summary !== '',
+        'matches' => $matches,
+        'note' => $matches === []
+            ? 'No stored message matched the query. The rolling summary may still contain relevant context.'
+            : 'Matches come from the full stored history; in_summary=true means the message is already folded into the rolling summary.',
+    ];
+}
+
+function tool_get_current_time(array $args): array
+{
+    $timezone = trim((string)($args['timezone'] ?? ''));
+    if ($timezone === '') {
+        $timezone = 'UTC';
+    }
+
+    try {
+        $tz = new DateTimeZone($timezone);
+    } catch (Exception $e) {
+        return ['error' => 'Unknown timezone "' . $timezone . '". Use an IANA name such as Europe/Moscow.'];
+    }
+
+    $now = new DateTimeImmutable('now', $tz);
+    return [
+        'timezone' => $tz->getName(),
+        'iso8601' => $now->format('Y-m-d\TH:i:sP'),
+        'human' => $now->format('l, F j, Y H:i:s P'),
+        'date' => $now->format('Y-m-d'),
+        'time' => $now->format('H:i:s'),
+        'weekday' => $now->format('l'),
+        'utc_offset' => $now->format('P'),
+        'unix' => $now->getTimestamp(),
+    ];
+}
+
+function tool_random_int(array $args): array
+{
+    $min = tool_int_arg($args['min'] ?? null);
+    $max = tool_int_arg($args['max'] ?? null);
+    if ($min === null || $max === null) {
+        return ['error' => 'Both "min" and "max" must be integers.'];
+    }
+    if ($min > $max) {
+        return ['error' => '"min" must be less than or equal to "max".'];
+    }
+
+    return [
+        'value' => random_int($min, $max),
+        'min' => $min,
+        'max' => $max,
+        'inclusive' => true,
+    ];
+}
+
+function execute_local_tool(string $name, array $args, array $context): array
+{
+    return match ($name) {
+        'find_task_answer' => tool_find_task_answer($args, $context),
+        'get_current_time' => tool_get_current_time($args),
+        'random_int' => tool_random_int($args),
+        default => ['error' => 'Unknown local tool: ' . $name],
+    };
+}
+
+// Detects an affirmative "I used/called <tool>" claim, so a fabricated result can be
+// replaced by a real call. Negative mentions ("I did not need the X tool") are ignored.
+function answer_claims_tool(string $answer, string $tool): bool
+{
+    if ($answer === '' || $tool === '') {
+        return false;
+    }
+    $lower = text_lower($answer);
+    $name = preg_quote(text_lower($tool), '/');
+    $pattern = '/\b(?:used|called|invoked|ran|using|calling)\b[^.\n]{0,40}\b' . $name . '\b/u';
+    if (preg_match($pattern, $lower)) {
+        return true;
+    }
+    return (bool)preg_match('/\b' . $name . '\b\s+(?:tool\s+)?(?:returned|gave|produced|said)\b/u', $lower);
+}
+
+// Runs the tool loop: each tool call is executed locally and its result is fed back
+// to the model until it produces a final answer or MAX_TOOL_ROUNDS is reached.
+function ask_with_tools(array $messages, array $cfg, array $engine, array $opts, array $context): array
+{
+    $toolOpts = $opts;
+    $toolOpts['tools'] = tool_definitions();
+    $toolNames = [];
+    foreach ($toolOpts['tools'] as $definition) {
+        $toolNames[] = (string)($definition['function']['name'] ?? '');
+    }
+
+    $conversation = $messages;
+    $toolsUsed = [];
+    $usage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
+    $reasoningTokens = 0;
+    $reasoning = '';
+    $answer = '';
+    $started = microtime(true);
+    // GLM sometimes writes "I used the random_int tool: 4" without calling it. When that
+    // happens, force the claimed tool once so the answer carries a real result.
+    $claimedRetry = false;
+    $forcedTool = '';
+
+    for ($round = 0; $round < MAX_TOOL_ROUNDS; $round++) {
+        $roundOpts = $toolOpts;
+        if ($forcedTool !== '') {
+            $roundOpts['tool_choice'] = [
+                'type' => 'function',
+                'function' => ['name' => $forcedTool],
+            ];
+        }
+        $result = ask_ai($conversation, $cfg, $engine, $roundOpts);
+        foreach (['prompt_tokens', 'completion_tokens', 'total_tokens'] as $key) {
+            $usage[$key] += (int)($result['usage'][$key] ?? 0);
+        }
+        $reasoningTokens += (int)($result['usage']['completion_tokens_details']['reasoning_tokens'] ?? 0);
+        if ($result['reasoning'] !== '') {
+            $reasoning = $result['reasoning'];
+        }
+
+        $toolCalls = $result['tool_calls'];
+        if ($toolCalls === []) {
+            if (!$claimedRetry && $toolsUsed === []) {
+                foreach ($toolNames as $name) {
+                    if ($name !== '' && answer_claims_tool($result['content'], $name)) {
+                        $claimedRetry = true;
+                        $forcedTool = $name;
+                        break;
+                    }
+                }
+                if ($forcedTool !== '') {
+                    // Do not replay the fabricated draft: it makes the model answer as if
+                    // replying to a correction. The nudge is also what makes MiMo (which
+                    // ignores tool_choice) actually call the tool.
+                    $conversation[] = [
+                        'role' => 'system',
+                        'content' => 'A draft answer claimed to use the ' . $forcedTool
+                            . ' tool without calling it. Ignore that draft. Call ' . $forcedTool
+                            . ' with the requested parameters now and answer using the actual result.',
+                    ];
+                    continue;
+                }
+            }
+            $answer = $result['content'];
+            break;
+        }
+
+        $conversation[] = [
+            'role' => 'assistant',
+            'content' => $result['content'],
+            'tool_calls' => $toolCalls,
+        ];
+
+        foreach ($toolCalls as $call) {
+            if (!is_array($call)) {
+                continue;
+            }
+            $name = (string)($call['function']['name'] ?? '');
+            $arguments = $call['function']['arguments'] ?? '{}';
+            $args = json_decode((string)$arguments, true);
+            if (!is_array($args)) {
+                $args = [];
+            }
+
+            try {
+                $toolResult = execute_local_tool($name, $args, $context);
+            } catch (Throwable $e) {
+                $toolResult = ['error' => 'Tool failed: ' . $e->getMessage()];
+            }
+            if ($name !== '') {
+                $toolsUsed[] = $name;
+            }
+
+            $encoded = json_encode($toolResult, JSON_UNESCAPED_UNICODE);
+            if (!is_string($encoded)) {
+                $encoded = '{"error":"Cannot encode the tool result."}';
+            }
+
+            $conversation[] = [
+                'role' => 'tool',
+                'tool_call_id' => (string)($call['id'] ?? ''),
+                'name' => $name,
+                'content' => $encoded,
+            ];
+        }
+        $forcedTool = '';
+    }
+
+    if ($answer === '') {
+        $answer = 'The model did not return a final answer after the local tool calls.';
+    }
+
+    $usage['completion_tokens_details'] = ['reasoning_tokens' => $reasoningTokens];
+
+    return [
+        'content' => $answer,
+        'reasoning' => $reasoning,
+        'usage' => $usage,
+        'duration' => microtime(true) - $started,
+        'tools_used' => array_values(array_unique($toolsUsed)),
+    ];
+}
+
+// Guarantees that a tool use is visible in the answer even if the model forgets to mention it.
+function with_tool_note(string $answer, array $tools): string
+{
+    if ($tools === []) {
+        return $answer;
+    }
+
+    $lower = text_lower($answer);
+    $missing = [];
+    foreach ($tools as $tool) {
+        if (text_pos($lower, text_lower($tool)) === false) {
+            $missing[] = $tool;
+        }
+    }
+    if ($missing === []) {
+        return $answer;
+    }
+
+    $label = count($missing) === 1 ? 'Local tool used' : 'Local tools used';
+    return rtrim($answer) . "\n\n" . $label . ': ' . implode(', ', $missing) . '.';
 }
 
 function storage_dir(): string
@@ -572,25 +1052,28 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             // Send the rolling summary plus the recent window. If a summary update failed,
             // start at summarized_upto so no message is silently dropped.
             $windowStart = max(0, min($cutoff, $summarizedUpto));
-            $apiMessages = [];
+            $system = TOOL_SYSTEM_PROMPT;
             if ($summary !== '') {
-                $apiMessages[] = [
-                    'role' => 'system',
-                    'content' => 'Summary of the earlier conversation (before the last '
-                        . CONTEXT_WINDOW_MESSAGES . " messages). Use it as context; do not repeat it verbatim.\n\n"
-                        . $summary,
-                ];
+                $system .= "\n\nSUMMARY OF THE EARLIER CONVERSATION (before the last "
+                    . CONTEXT_WINDOW_MESSAGES . " messages; use it as context, do not repeat it verbatim):\n"
+                    . $summary;
             }
+            $apiMessages = [['role' => 'system', 'content' => $system]];
             $apiMessages = array_merge($apiMessages, array_slice($conversation, $windowStart));
             $contextMessages = $total - $windowStart;
 
-            $result = ask_ai($apiMessages, $cfg, ENGINES[$engineId], [
+            $result = ask_with_tools($apiMessages, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
                 'temperature' => $temperature,
+            ], [
+                'messages' => $conversation,
+                'summary' => $summary,
+                'summarized_upto' => $summarizedUpto,
             ]);
-            $answer = $result['content'];
+            $toolsUsed = $result['tools_used'];
+            $answer = with_tool_note($result['content'], $toolsUsed);
             $usage = $result['usage'];
             $reasoning = $result['reasoning'];
 
@@ -599,6 +1082,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'content' => $answer,
                 'reasoning' => $reasoning,
                 'reasoning_tokens' => token_count($usage['completion_tokens_details']['reasoning_tokens'] ?? null),
+                'tools_used' => $toolsUsed,
             ];
             $state['messages'] = $conversation;
             $state['last_stats'] = [
