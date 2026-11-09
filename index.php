@@ -638,7 +638,7 @@ header('Content-Type: text/html; charset=utf-8');
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><title>Chat</title>
+<meta charset="utf-8"><link rel="icon" type="image/x-icon" href="favicon.ico?v=1"><title>Chat</title>
 <style>
 :root{
   --bg:hsl(0,9%,7%);
