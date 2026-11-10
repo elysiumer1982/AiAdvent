@@ -512,6 +512,7 @@ function ask_with_tools(array $messages, array $cfg, array $engine, array $opts,
 
     $conversation = $messages;
     $toolsUsed = [];
+    $toolActivity = [];
     $usage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
     $reasoningTokens = 0;
     $reasoning = '';
@@ -590,6 +591,11 @@ function ask_with_tools(array $messages, array $cfg, array $engine, array $opts,
             }
             if ($name !== '') {
                 $toolsUsed[] = $name;
+                $toolActivity[] = [
+                    'name' => $name,
+                    'arguments' => $args,
+                    'ok' => !isset($toolResult['error']),
+                ];
             }
 
             $encoded = json_encode($toolResult, JSON_UNESCAPED_UNICODE);
@@ -619,6 +625,7 @@ function ask_with_tools(array $messages, array $cfg, array $engine, array $opts,
         'usage' => $usage,
         'duration' => microtime(true) - $started,
         'tools_used' => array_values(array_unique($toolsUsed)),
+        'tool_activity' => $toolActivity,
     ];
 }
 
@@ -1083,6 +1090,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'reasoning' => $reasoning,
                 'reasoning_tokens' => token_count($usage['completion_tokens_details']['reasoning_tokens'] ?? null),
                 'tools_used' => $toolsUsed,
+                'tool_activity' => $result['tool_activity'],
             ];
             $state['messages'] = $conversation;
             $state['last_stats'] = [
@@ -1136,6 +1144,14 @@ header('Content-Type: text/html; charset=utf-8');
   --accent:hsl(62,100%,90%);
   --accent-text:hsl(0,9%,7%);
   --danger:#ff453a;
+  --user:hsl(205,75%,68%);
+  --user-bg:hsl(205,45%,12%);
+  --ai:hsl(145,45%,62%);
+  --ai-bg:hsl(145,30%,11%);
+  --think:hsl(38,88%,66%);
+  --think-bg:hsl(38,35%,11%);
+  --tool:hsl(275,62%,74%);
+  --tool-bg:hsl(275,28%,12%);
 }
 *{box-sizing:border-box}
 body{margin:0;padding:16px;background:var(--bg);color:var(--text);
@@ -1146,22 +1162,33 @@ a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 .chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1480px}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
-  border:1px solid var(--border);border-radius:6px;padding:8px 12px}
+  border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
 #stats{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 #stats h2{margin:0 0 8px;font-size:14px}
 #stats dl{display:grid;grid-template-columns:1fr auto;gap:6px 10px;margin:0}
 #stats dt{color:var(--text-weak)}
 #stats dd{margin:0;color:var(--text-strong);text-align:right;font-variant-numeric:tabular-nums}
-.msg{padding:8px 0;border-top:1px solid var(--border-weak)}
-.msg:first-child{border-top:0}
+.msg{padding:8px 10px;border:0;border-left:3px solid transparent;border-radius:6px}
 .msg strong{color:var(--text-strong)}
-.msg.user strong{color:var(--accent)}
+.msg.user{background:var(--user-bg);border-left-color:var(--user)}
+.msg.user strong{color:var(--user)}
+.msg.ai{background:var(--ai-bg);border-left-color:var(--ai)}
+.msg.ai strong{color:var(--ai)}
 .msg .text{white-space:pre-wrap;color:var(--text)}
 .empty{color:var(--text-weak);margin:0}
-details.think{margin:6px 0}
-details.think summary{cursor:pointer;color:var(--text-weak)}
-details.think .text{border-left:2px solid var(--border);padding-left:8px;margin-top:4px;color:var(--text-weak)}
+details.think{margin:6px 0;padding:6px 8px;background:var(--think-bg);
+  border-left:3px solid var(--think);border-radius:6px}
+details.think summary{cursor:pointer;color:var(--think);font-weight:600}
+details.think .text{border:0;padding:0;margin-top:4px;color:hsl(38,22%,82%)}
+.tool-use{margin:6px 0;padding:6px 8px;background:var(--tool-bg);
+  border-left:3px solid var(--tool);border-radius:6px;font-size:13px;
+  display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
+.tool-use strong{color:var(--tool)}
+.tool-call{display:flex;flex-wrap:wrap;gap:4px 6px;align-items:baseline}
+.tool-name{color:var(--tool);font-weight:600}
+.tool-call.error .tool-name{color:var(--danger)}
+.tool-args{color:hsl(275,20%,80%)}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
 [hidden]{display:none !important}
@@ -1211,12 +1238,45 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <div class="msg <?= ($message['role'] ?? '') === 'user' ? 'user' : 'ai' ?>">
 <strong><?= ($message['role'] ?? '') === 'user' ? 'You' : 'AI' ?>:</strong>
 <?php $thinking = ($message['role'] ?? '') === 'assistant' ? (string)($message['reasoning'] ?? '') : ''; ?>
+<?php
+$toolActivity = [];
+if (($message['role'] ?? '') !== 'user') {
+    $storedActivity = $message['tool_activity'] ?? null;
+    if (is_array($storedActivity)) {
+        foreach ($storedActivity as $call) {
+            if (is_array($call) && isset($call['name'])) {
+                $toolActivity[] = $call;
+            }
+        }
+    }
+    if ($toolActivity === [] && is_array($message['tools_used'] ?? null)) {
+        foreach ($message['tools_used'] as $usedName) {
+            $toolActivity[] = ['name' => (string)$usedName];
+        }
+    }
+}
+?>
 <?php if ($thinking !== ''): ?>
 <?php $thinkingTokens = $message['reasoning_tokens'] ?? null; ?>
 <details class="think" open>
 <summary>Thinking<?= $thinkingTokens === null ? '' : ' (' . (int)$thinkingTokens . ' tokens)' ?></summary>
 <div class="text"><?= h($thinking) ?></div>
 </details>
+<?php endif; ?>
+<?php if ($toolActivity !== []): ?>
+<div class="tool-use">
+<strong>Tool<?= count($toolActivity) > 1 ? 's' : '' ?>:</strong>
+<?php foreach ($toolActivity as $call): ?>
+<?php $callName = (string)($call['name'] ?? ''); ?>
+<?php $callArgs = is_array($call['arguments'] ?? null) ? $call['arguments'] : []; ?>
+<div class="tool-call<?= (($call['ok'] ?? true) === false) ? ' error' : '' ?>"><span class="tool-name"><?= h($callName) ?></span><?php
+$argsJson = $callArgs === [] ? '' : json_encode($callArgs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
+    echo '<span class="tool-args">' . h($argsJson) . '</span>';
+}
+?></div>
+<?php endforeach; ?>
+</div>
 <?php endif; ?>
 <div class="text"><?= h((string)($message['content'] ?? '')) ?></div>
 <?php if (($message['role'] ?? '') === 'assistant' && ($message['content'] ?? '') === ''): ?>
