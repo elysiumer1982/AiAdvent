@@ -1451,7 +1451,20 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php endif; ?>
 <script>
 var c = document.getElementById('chat');
+var side = document.querySelector('.side');
+var syncChatHeight = function () {
+  if (!c || !side) { return; }
+  // Match the chat to the combined height of both stats panels, but only while
+  // the sidebar is beside the chat (on narrow screens it wraps below).
+  var sideBySide = side.offsetTop === c.offsetTop;
+  c.style.height = sideBySide ? side.offsetHeight + 'px' : '';
+};
+syncChatHeight();
 if (c) { c.scrollTop = c.scrollHeight; }
+window.addEventListener('resize', function () {
+  syncChatHeight();
+  if (c) { c.scrollTop = c.scrollHeight; }
+});
 var eng = document.querySelector('select[name=engine]');
 var temp = document.getElementById('temperature-label');
 if (eng && temp) {
