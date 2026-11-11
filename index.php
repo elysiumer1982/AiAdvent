@@ -679,6 +679,46 @@ function storage_path(): string
     return storage_dir() . '/chat.php';
 }
 
+function default_session_stats(): array
+{
+    return [
+        'turns' => 0,
+        'prompt_tokens' => 0,
+        'completion_tokens' => 0,
+        'total_tokens' => 0,
+        'seconds' => 0.0,
+        'summary_seconds' => 0.0,
+        'tool_calls' => 0,
+        'summary_updates' => 0,
+        'since' => null,
+        'updated_at' => null,
+    ];
+}
+
+function normalize_session_stats($raw): array
+{
+    $stats = default_session_stats();
+    if (!is_array($raw)) {
+        return $stats;
+    }
+    foreach (['turns', 'prompt_tokens', 'completion_tokens', 'total_tokens', 'tool_calls', 'summary_updates'] as $key) {
+        if (isset($raw[$key]) && is_numeric($raw[$key])) {
+            $stats[$key] = max(0, (int)$raw[$key]);
+        }
+    }
+    foreach (['seconds', 'summary_seconds'] as $key) {
+        if (isset($raw[$key]) && is_numeric($raw[$key])) {
+            $stats[$key] = max(0.0, (float)$raw[$key]);
+        }
+    }
+    foreach (['since', 'updated_at'] as $key) {
+        if (isset($raw[$key]) && is_numeric($raw[$key])) {
+            $stats[$key] = max(0, (int)$raw[$key]);
+        }
+    }
+    return $stats;
+}
+
 // Returns the whole conversation plus the rolling summary and how many messages it covers.
 function load_state(): array
 {
@@ -687,6 +727,7 @@ function load_state(): array
         'summary' => '',
         'summarized_upto' => 0,
         'last_stats' => null,
+        'session_stats' => default_session_stats(),
     ];
 
     $path = storage_path();
@@ -731,6 +772,7 @@ function load_state(): array
         'summary' => is_string($data['summary'] ?? null) ? $data['summary'] : '',
         'summarized_upto' => max(0, min($upto, count($messages))),
         'last_stats' => is_array($data['last_stats'] ?? null) ? $data['last_stats'] : null,
+        'session_stats' => normalize_session_stats($data['session_stats'] ?? null),
     ];
 }
 
@@ -978,6 +1020,7 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 $state = load_state();
 $history = $state['messages'];
 $stats = $state['last_stats'];
+$sessionStats = $state['session_stats'];
 $engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
 
 $prompt = '';
@@ -986,6 +1029,17 @@ $maxTokensRaw = '';
 $reasoningRaw = '';
 $temperatureRaw = (string)($_SESSION['temperature'] ?? '');
 $error = null;
+
+if ($isPost && $loggedIn && isset($_POST['reset_stats'])) {
+    try {
+        $state['session_stats'] = default_session_stats();
+        save_state($state);
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $error = $e->getMessage();
+    }
+}
 
 if ($isPost && $loggedIn && isset($_POST['text'])) {
     $prompt = trim((string)$_POST['text']);
@@ -1037,12 +1091,14 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $summary = (string)$state['summary'];
             $summarizedUpto = (int)$state['summarized_upto'];
             $summarySeconds = 0.0;
+            $summaryUpdated = false;
             if ($cutoff > $summarizedUpto) {
                 $older = array_slice($conversation, $summarizedUpto, $cutoff - $summarizedUpto);
                 $summaryStarted = microtime(true);
                 $updated = update_summary($summary, $older, $cfg, ENGINES[$engineId]);
                 $summarySeconds = microtime(true) - $summaryStarted;
                 if ($updated !== null) {
+                    $summaryUpdated = true;
                     $summary = $updated;
                     $summarizedUpto = $cutoff;
                     $state['summary'] = $summary;
@@ -1093,16 +1149,39 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'tool_activity' => $result['tool_activity'],
             ];
             $state['messages'] = $conversation;
+            $promptTokens = token_count($usage['prompt_tokens'] ?? null);
+            $completionTokens = token_count($usage['completion_tokens'] ?? null);
+            $totalTokens = token_count($usage['total_tokens'] ?? null);
             $state['last_stats'] = [
                 'engine' => ENGINES[$engineId]['label'],
-                'prompt_tokens' => token_count($usage['prompt_tokens'] ?? null),
-                'completion_tokens' => token_count($usage['completion_tokens'] ?? null),
-                'total_tokens' => token_count($usage['total_tokens'] ?? null),
+                'prompt_tokens' => $promptTokens,
+                'completion_tokens' => $completionTokens,
+                'total_tokens' => $totalTokens,
                 'seconds' => $result['duration'],
                 'context_messages' => $contextMessages,
                 'summary_chars' => $summary !== '' ? text_length($summary) : 0,
                 'summary_seconds' => $summarySeconds,
             ];
+
+            $sessionStats = normalize_session_stats($state['session_stats'] ?? null);
+            $now = time();
+            $sessionStats['turns']++;
+            foreach (['prompt_tokens' => $promptTokens, 'completion_tokens' => $completionTokens, 'total_tokens' => $totalTokens] as $key => $value) {
+                if ($value !== null) {
+                    $sessionStats[$key] += $value;
+                }
+            }
+            $sessionStats['seconds'] += (float)$result['duration'];
+            $sessionStats['summary_seconds'] += $summarySeconds;
+            $sessionStats['tool_calls'] += count($result['tool_activity']);
+            if ($summaryUpdated) {
+                $sessionStats['summary_updates']++;
+            }
+            if ($sessionStats['since'] === null) {
+                $sessionStats['since'] = $now;
+            }
+            $sessionStats['updated_at'] = $now;
+            $state['session_stats'] = $sessionStats;
             save_state($state);
 
             // Redirect so a reload does not resubmit the message; the chat itself persists.
@@ -1163,12 +1242,18 @@ a:hover{text-decoration:underline}
 .chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1480px}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
-#stats{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
+#stats{background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
-#stats h2{margin:0 0 8px;font-size:14px}
-#stats dl{display:grid;grid-template-columns:1fr auto;gap:6px 10px;margin:0}
-#stats dt{color:var(--text-weak)}
-#stats dd{margin:0;color:var(--text-strong);text-align:right;font-variant-numeric:tabular-nums}
+.side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
+.side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+.side h2{margin:0 0 8px;font-size:14px}
+.side dl{display:grid;grid-template-columns:1fr auto;gap:6px 10px;margin:0}
+.side dt{color:var(--text-weak)}
+.side dd{margin:0;color:var(--text-strong);text-align:right;font-variant-numeric:tabular-nums}
+.side form{margin:10px 0 0}
+.reset{width:100%;padding:5px 10px;font-size:12px;font-weight:400;background:transparent;
+  color:var(--text-weak);border:1px solid var(--border)}
+.reset:hover{background:transparent;color:var(--danger);border-color:var(--danger)}
 .msg{padding:8px 10px;border:0;border-left:3px solid transparent;border-radius:6px}
 .msg strong{color:var(--text-strong)}
 .msg.user{background:var(--user-bg);border-left-color:var(--user)}
@@ -1286,6 +1371,7 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php endforeach; ?>
 <?php endif; ?>
 </div>
+<div class="side">
 <aside id="stats">
 <h2>Request stats</h2>
 <?php if ($stats === null): ?>
@@ -1305,6 +1391,35 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </dl>
 <?php endif; ?>
 </aside>
+<aside id="session-stats">
+<h2>Session stats</h2>
+<?php if (($sessionStats['turns'] ?? 0) === 0): ?>
+<p class="empty"><em>No counted requests yet. Totals begin with your next request; Reset stats clears them.</em></p>
+<?php else: ?>
+<dl>
+<dt>Turns</dt><dd><?= (int)$sessionStats['turns'] ?></dd>
+<dt>Request tokens</dt><dd><?= (int)$sessionStats['prompt_tokens'] ?></dd>
+<dt>Answer tokens</dt><dd><?= (int)$sessionStats['completion_tokens'] ?></dd>
+<dt>Total tokens</dt><dd><?= (int)$sessionStats['total_tokens'] ?></dd>
+<dt>Tool calls</dt><dd><?= (int)$sessionStats['tool_calls'] ?></dd>
+<dt>Summary updates</dt><dd><?= (int)$sessionStats['summary_updates'] ?></dd>
+<dt>Answer time</dt><dd><?= number_format((float)$sessionStats['seconds'], 2) ?> s</dd>
+<dt>Summary time</dt><dd><?= number_format((float)$sessionStats['summary_seconds'], 2) ?> s</dd>
+<dt>Total time</dt><dd><?= number_format((float)$sessionStats['seconds'] + (float)$sessionStats['summary_seconds'], 2) ?> s</dd>
+<?php if (!empty($sessionStats['since'])): ?>
+<dt>Since</dt><dd><?= h(gmdate('Y-m-d H:i', (int)$sessionStats['since'])) ?> UTC</dd>
+<?php endif; ?>
+<?php if (!empty($sessionStats['updated_at'])): ?>
+<dt>Updated</dt><dd><?= h(gmdate('Y-m-d H:i', (int)$sessionStats['updated_at'])) ?> UTC</dd>
+<?php endif; ?>
+</dl>
+<?php endif; ?>
+<form method="post" action="">
+<input type="hidden" name="reset_stats" value="1">
+<button type="submit" class="reset">Reset stats</button>
+</form>
+</aside>
+</div>
 </div>
 <h2>Ask</h2>
 <form method="post" action="">
