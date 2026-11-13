@@ -4,7 +4,8 @@ declare(strict_types=1);
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
 // The full conversation is stored on disk and never truncated: outside the web root when
 // possible (../ai-data/), otherwise in data/ behind a PHP stub. Each request sends the last
-// 100 messages plus a rolling summary of everything older.
+// N messages plus optional older-context handling chosen in the UI (rolling summary,
+// sliding window, or sticky facts).
 // Settings and login credentials come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 65536;
@@ -12,17 +13,29 @@ const MAX_STOP_SEQUENCES = 4;
 const MAX_STOP_CHARS = 64;
 const MAX_TOKENS_LIMIT = 32768;
 const REASONING_EFFORTS = ['low', 'medium', 'high'];
-const CONTEXT_WINDOW_MESSAGES = 100;
+const DEFAULT_CONTEXT_MESSAGES = 100;
+const MIN_CONTEXT_MESSAGES = 1;
+const MAX_CONTEXT_MESSAGES = 200;
+const CONTEXT_STRATEGIES = [
+    'summary' => 'Summary',
+    'sliding' => 'Sliding window',
+    'facts' => 'Sticky facts',
+];
 const SUMMARY_MAX_TOKENS = 1400;
 const SUMMARY_TRANSCRIPT_MAX_CHARS = 60000;
 const SUMMARY_MESSAGE_MAX_CHARS = 4000;
+const FACTS_MAX_TOKENS = 1400;
+const FACTS_MAX_KEYS = 60;
+const FACTS_KEY_MAX_CHARS = 100;
+const FACTS_VALUE_MAX_CHARS = 400;
+const FACTS_CHUNK_CHARS = 30000;
 const MAX_TOOL_ROUNDS = 4;
 const TOOL_EXCERPT_CHARS = 600;
 
 const TOOL_SYSTEM_PROMPT = <<<'TXT'
 LOCAL TOOLS
 You can call the following local tools, and you should prefer them over guessing when they are relevant:
-- find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the rolling summary) for the answer to an earlier task or question.
+- find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the summary or sticky facts) for the answer to an earlier task or question.
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
 
@@ -45,6 +58,20 @@ Keep concrete numbers, names and rules exactly. Keep other topics only when they
 app should work. Drop small talk and one-off questions.
 
 Write concise bullet points, at most 350 words, in English. Output only the summary.
+TXT;
+
+const STICKY_FACTS_INSTRUCTION = <<<'TXT'
+You maintain a compact key-value store of sticky facts from a long chat about a web application.
+You receive the current facts as a JSON object and messages that just fell out of the recent window.
+Return ONE updated JSON object that merges the new information into the current facts.
+
+Rules:
+- Keep facts that are still true; update changed values and drop contradicted or obsolete facts.
+- Prefer stable, reusable facts: app requirements, features, UI behaviour, defaults, limits, data handling, deployment and security decisions, user preferences, names, numbers, and open questions.
+- Use short descriptive keys (2 to 6 words). Values must be single concise strings, at most 300 characters.
+- Do not include small talk, one-off questions, or transient details.
+- Keep at most 60 facts.
+- Return only the JSON object, without markdown fences or commentary.
 TXT;
 
 // Selectable engines. All three are included in the OpenCode Go subscription.
@@ -209,7 +236,7 @@ function tool_definitions(): array
             'type' => 'function',
             'function' => [
                 'name' => 'find_task_answer',
-                'description' => 'Search the ENTIRE stored conversation history, including messages older than the recent window and messages already folded into the rolling summary, for the answer to an earlier task or question. Returns the best matching messages with an excerpt.',
+                'description' => 'Search the ENTIRE stored conversation history, including messages older than the recent window and messages already folded into the summary or sticky facts, for the answer to an earlier task or question. Returns the best matching messages with an excerpt.',
                 'parameters' => [
                     'type' => 'object',
                     'properties' => [
@@ -321,6 +348,9 @@ function tool_find_task_answer(array $args, array $context): array
     $messages = is_array($context['messages'] ?? null) ? $context['messages'] : [];
     $summary = (string)($context['summary'] ?? '');
     $upto = (int)($context['summarized_upto'] ?? 0);
+    $facts = is_array($context['facts'] ?? null) ? $context['facts'] : [];
+    $factsUpto = (int)($context['facts_upto'] ?? 0);
+    $strategy = (string)($context['strategy'] ?? 'summary');
 
     $needle = text_lower($query);
     $stopwords = [
@@ -406,6 +436,7 @@ function tool_find_task_answer(array $args, array $context): array
             'index' => $index,
             'role' => (string)($message['role'] ?? ''),
             'in_summary' => $index < $upto,
+            'in_facts' => $index < $factsUpto,
             'score' => $score,
             'excerpt' => $excerpt,
         ];
@@ -419,12 +450,15 @@ function tool_find_task_answer(array $args, array $context): array
     return [
         'query' => $query,
         'total_messages' => count($messages),
+        'context_strategy' => $strategy,
         'summarized_upto' => $upto,
         'summary_available' => $summary !== '',
+        'facts_upto' => $factsUpto,
+        'facts_available' => $facts !== [],
         'matches' => $matches,
         'note' => $matches === []
-            ? 'No stored message matched the query. The rolling summary may still contain relevant context.'
-            : 'Matches come from the full stored history; in_summary=true means the message is already folded into the rolling summary.',
+            ? 'No stored message matched the query. The summary or sticky facts may still contain relevant context.'
+            : 'Matches come from the full stored history; in_summary/in_facts mean the message is already folded into that older-context store.',
     ];
 }
 
@@ -719,13 +753,59 @@ function normalize_session_stats($raw): array
     return $stats;
 }
 
-// Returns the whole conversation plus the rolling summary and how many messages it covers.
+// Key-value facts are stored as a flat object: {short key: concise string value}.
+function normalize_facts($raw): array
+{
+    if (!is_array($raw)) {
+        return [];
+    }
+    $facts = [];
+    foreach ($raw as $key => $value) {
+        if (!is_string($key) && !is_int($key)) {
+            continue;
+        }
+        $key = trim((string)$key);
+        if ($key === '' || !is_scalar($value)) {
+            continue;
+        }
+        if (is_bool($value)) {
+            $value = $value ? 'yes' : 'no';
+        }
+        $value = trim((string)$value);
+        if ($value === '') {
+            continue;
+        }
+        $facts[text_cut($key, FACTS_KEY_MAX_CHARS)] = text_cut($value, FACTS_VALUE_MAX_CHARS);
+        if (count($facts) >= FACTS_MAX_KEYS) {
+            break;
+        }
+    }
+    return $facts;
+}
+
+function facts_block(array $facts): string
+{
+    $lines = [];
+    foreach ($facts as $key => $value) {
+        $lines[] = '- ' . single_line((string)$key) . ': ' . single_line((string)$value);
+    }
+    return implode("\n", $lines);
+}
+
+function single_line(string $s): string
+{
+    return trim(preg_replace('/\s+/u', ' ', $s) ?? $s);
+}
+
+// Returns the whole conversation plus older-context stores and how many messages they cover.
 function load_state(): array
 {
     $defaults = [
         'messages' => [],
         'summary' => '',
         'summarized_upto' => 0,
+        'facts' => [],
+        'facts_upto' => 0,
         'last_stats' => null,
         'session_stats' => default_session_stats(),
     ];
@@ -766,11 +846,17 @@ function load_state(): array
     if (!is_int($upto)) {
         $upto = 0;
     }
+    $factsUpto = $data['facts_upto'] ?? 0;
+    if (!is_int($factsUpto)) {
+        $factsUpto = 0;
+    }
 
     return [
         'messages' => $messages,
         'summary' => is_string($data['summary'] ?? null) ? $data['summary'] : '',
         'summarized_upto' => max(0, min($upto, count($messages))),
+        'facts' => normalize_facts($data['facts'] ?? null),
+        'facts_upto' => max(0, min($factsUpto, count($messages))),
         'last_stats' => is_array($data['last_stats'] ?? null) ? $data['last_stats'] : null,
         'session_stats' => normalize_session_stats($data['session_stats'] ?? null),
     ];
@@ -871,6 +957,97 @@ function update_summary(string $summary, array $messages, array $cfg, array $eng
     return $updated === '' ? null : $updated;
 }
 
+// Splits older messages into bounded transcripts so a large backlog can be folded into facts
+// in several calls without dropping the tail.
+function facts_transcripts(array $messages): array
+{
+    $chunks = [];
+    $parts = [];
+    $length = 0;
+    foreach ($messages as $message) {
+        $content = trim((string)($message['content'] ?? ''));
+        if ($content === '') {
+            continue;
+        }
+        $content = text_cut($content, SUMMARY_MESSAGE_MAX_CHARS);
+        $role = ($message['role'] ?? '') === 'assistant' ? 'Assistant' : 'User';
+        $part = $role . ': ' . $content . "\n\n";
+        $partLength = text_length($part);
+        if ($parts !== [] && $length + $partLength > FACTS_CHUNK_CHARS) {
+            $chunks[] = implode('', $parts);
+            $parts = [];
+            $length = 0;
+        }
+        $parts[] = $part;
+        $length += $partLength;
+    }
+    if ($parts !== []) {
+        $chunks[] = implode('', $parts);
+    }
+    return $chunks;
+}
+
+// Extracts the JSON object from a model answer (tolerates code fences and stray prose).
+function parse_facts_response(string $content): ?array
+{
+    $text = trim($content);
+    if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $text, $m)) {
+        $text = trim($m[1]);
+    }
+    $start = strpos($text, '{');
+    $end = strrpos($text, '}');
+    if ($start === false || $end === false || $end < $start) {
+        return null;
+    }
+    $decoded = json_decode(substr($text, $start, $end - $start + 1), true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+    if ($decoded !== [] && array_is_list($decoded)) {
+        return null;
+    }
+    return normalize_facts($decoded);
+}
+
+// Merges messages that aged out of the sliding window into the sticky facts object.
+// Returns the updated facts, or null when an extraction call failed (nothing is advanced).
+function update_facts(array $facts, array $messages, array $cfg, array $engine): ?array
+{
+    $transcripts = facts_transcripts($messages);
+    if ($transcripts === []) {
+        return $facts;
+    }
+
+    $current = normalize_facts($facts);
+    foreach ($transcripts as $transcript) {
+        $prompt = "CURRENT FACTS (JSON):\n"
+            . json_encode($current === [] ? new stdClass() : $current, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+            . "\n\nMESSAGES TO ADD:\n"
+            . $transcript;
+
+        try {
+            $result = ask_ai([
+                ['role' => 'system', 'content' => STICKY_FACTS_INSTRUCTION],
+                ['role' => 'user', 'content' => $prompt],
+            ], $cfg, $engine, ['max_tokens' => FACTS_MAX_TOKENS]);
+        } catch (RuntimeException $e) {
+            error_log('Facts update failed: ' . $e->getMessage());
+            return null;
+        }
+
+        $parsed = parse_facts_response((string)$result['content']);
+        if ($parsed === null) {
+            error_log('Facts update returned invalid JSON: ' . text_cut((string)$result['content'], 500));
+            return null;
+        }
+        // An empty object is ignored so a formatting slip cannot wipe known facts.
+        if ($parsed !== []) {
+            $current = $parsed;
+        }
+    }
+    return $current;
+}
+
 function human_bytes(float $bytes): string
 {
     $units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -954,6 +1131,46 @@ function supports_temperature(string $engineId): bool
     return isset(ENGINES[$engineId]['temperature_max']);
 }
 
+function parse_context_strategy(string $raw): string
+{
+    $raw = trim($raw);
+    if (!isset(CONTEXT_STRATEGIES[$raw])) {
+        throw new RuntimeException('Unknown context strategy.');
+    }
+    return $raw;
+}
+
+function parse_context_messages(string $raw): int
+{
+    if (!preg_match('/^\d+$/', $raw)) {
+        throw new RuntimeException(
+            'Recent messages must be a whole number between ' . MIN_CONTEXT_MESSAGES
+            . ' and ' . MAX_CONTEXT_MESSAGES . '.'
+        );
+    }
+    $value = (int)$raw;
+    if ($value < MIN_CONTEXT_MESSAGES || $value > MAX_CONTEXT_MESSAGES) {
+        throw new RuntimeException(
+            'Recent messages must be a whole number between ' . MIN_CONTEXT_MESSAGES
+            . ' and ' . MAX_CONTEXT_MESSAGES . '.'
+        );
+    }
+    return $value;
+}
+
+function resolve_context_strategy($value): string
+{
+    return is_string($value) && isset(CONTEXT_STRATEGIES[$value]) ? $value : 'summary';
+}
+
+function resolve_context_window($value): int
+{
+    if (!is_numeric($value)) {
+        return DEFAULT_CONTEXT_MESSAGES;
+    }
+    return max(MIN_CONTEXT_MESSAGES, min(MAX_CONTEXT_MESSAGES, (int)$value));
+}
+
 function temperature_max(string $engineId): float
 {
     return (float)(ENGINES[$engineId]['temperature_max'] ?? 2.0);
@@ -1022,6 +1239,8 @@ $history = $state['messages'];
 $stats = $state['last_stats'];
 $sessionStats = $state['session_stats'];
 $engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
+$strategy = resolve_context_strategy($_SESSION['context_strategy'] ?? null);
+$windowSize = resolve_context_window($_SESSION['context_messages'] ?? null);
 
 $prompt = '';
 $stopRaw = '';
@@ -1048,6 +1267,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $reasoningRaw = trim((string)($_POST['reasoning'] ?? ''));
     $temperatureRaw = trim((string)($_POST['temperature'] ?? ''));
     $engineRaw = trim((string)($_POST['engine'] ?? ''));
+    $strategyRaw = trim((string)($_POST['context_strategy'] ?? ''));
+    $windowRaw = trim((string)($_POST['context_messages'] ?? ''));
 
     if ($engineRaw !== '' && !isset(ENGINES[$engineRaw])) {
         $error = 'Unknown AI engine.';
@@ -1060,6 +1281,24 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     if (supports_temperature($engineId)) {
         $_SESSION['temperature'] = $temperatureRaw;
     }
+
+    // Context settings are remembered even when the message itself fails validation.
+    if ($strategyRaw !== '') {
+        try {
+            $strategy = parse_context_strategy($strategyRaw);
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+    }
+    if ($windowRaw !== '') {
+        try {
+            $windowSize = parse_context_messages($windowRaw);
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+    }
+    $_SESSION['context_strategy'] = $strategy;
+    $_SESSION['context_messages'] = $windowSize;
 
     if ($error === null && $prompt === '') {
         $error = 'Please enter some text.';
@@ -1084,15 +1323,18 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 @set_time_limit(2 * (int)($cfg['timeout'] ?? 60) + 60);
             }
 
-            // Everything older than the last CONTEXT_WINDOW_MESSAGES belongs in the rolling
-            // summary. Fold in whatever has aged out and is not summarized yet.
+            // Build older context according to the selected strategy. The window itself is
+            // always the newest $windowSize messages; this block only handles what is older.
             $total = count($conversation);
-            $cutoff = max(0, $total - CONTEXT_WINDOW_MESSAGES);
+            $cutoff = max(0, $total - $windowSize);
             $summary = (string)$state['summary'];
             $summarizedUpto = (int)$state['summarized_upto'];
+            $facts = normalize_facts($state['facts'] ?? null);
+            $factsUpto = (int)$state['facts_upto'];
             $summarySeconds = 0.0;
             $summaryUpdated = false;
-            if ($cutoff > $summarizedUpto) {
+
+            if ($strategy === 'summary' && $cutoff > $summarizedUpto) {
                 $older = array_slice($conversation, $summarizedUpto, $cutoff - $summarizedUpto);
                 $summaryStarted = microtime(true);
                 $updated = update_summary($summary, $older, $cfg, ENGINES[$engineId]);
@@ -1103,23 +1345,51 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     $summarizedUpto = $cutoff;
                     $state['summary'] = $summary;
                     $state['summarized_upto'] = $summarizedUpto;
-                    // Persist the summary even if the main request fails later.
+                    // Persist older context even if the main request fails later.
                     try {
                         save_state($state);
                     } catch (RuntimeException $e) {
                         error_log('Cannot save summary: ' . $e->getMessage());
                     }
                 }
+            } elseif ($strategy === 'facts' && $cutoff > $factsUpto) {
+                $older = array_slice($conversation, $factsUpto, $cutoff - $factsUpto);
+                $factsStarted = microtime(true);
+                $updatedFacts = update_facts($facts, $older, $cfg, ENGINES[$engineId]);
+                $summarySeconds = microtime(true) - $factsStarted;
+                if ($updatedFacts !== null) {
+                    $summaryUpdated = true;
+                    $facts = $updatedFacts;
+                    $factsUpto = $cutoff;
+                    $state['facts'] = $facts;
+                    $state['facts_upto'] = $factsUpto;
+                    try {
+                        save_state($state);
+                    } catch (RuntimeException $e) {
+                        error_log('Cannot save facts: ' . $e->getMessage());
+                    }
+                }
             }
 
-            // Send the rolling summary plus the recent window. If a summary update failed,
-            // start at summarized_upto so no message is silently dropped.
-            $windowStart = max(0, min($cutoff, $summarizedUpto));
+            // Send the recent window plus whatever older context this strategy keeps. If an
+            // update failed, start at its last stored position so no message is silently dropped.
             $system = TOOL_SYSTEM_PROMPT;
-            if ($summary !== '') {
-                $system .= "\n\nSUMMARY OF THE EARLIER CONVERSATION (before the last "
-                    . CONTEXT_WINDOW_MESSAGES . " messages; use it as context, do not repeat it verbatim):\n"
-                    . $summary;
+            if ($strategy === 'summary') {
+                $windowStart = max(0, min($cutoff, $summarizedUpto));
+                if ($summary !== '') {
+                    $system .= "\n\nSUMMARY OF THE EARLIER CONVERSATION (before the last "
+                        . $windowSize . " messages; use it as context, do not repeat it verbatim):\n"
+                        . $summary;
+                }
+            } elseif ($strategy === 'facts') {
+                $windowStart = max(0, min($cutoff, $factsUpto));
+                if ($facts !== []) {
+                    $system .= "\n\nSTICKY FACTS FROM THE EARLIER CONVERSATION (key-value reference from before the last "
+                        . $windowSize . " messages; keep them consistent unless the current request changes them):\n"
+                        . facts_block($facts);
+                }
+            } else {
+                $windowStart = $cutoff;
             }
             $apiMessages = [['role' => 'system', 'content' => $system]];
             $apiMessages = array_merge($apiMessages, array_slice($conversation, $windowStart));
@@ -1134,6 +1404,9 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'messages' => $conversation,
                 'summary' => $summary,
                 'summarized_upto' => $summarizedUpto,
+                'facts' => $facts,
+                'facts_upto' => $factsUpto,
+                'strategy' => $strategy,
             ]);
             $toolsUsed = $result['tools_used'];
             $answer = with_tool_note($result['content'], $toolsUsed);
@@ -1159,7 +1432,10 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'total_tokens' => $totalTokens,
                 'seconds' => $result['duration'],
                 'context_messages' => $contextMessages,
+                'strategy' => CONTEXT_STRATEGIES[$strategy],
+                'window' => $windowSize,
                 'summary_chars' => $summary !== '' ? text_length($summary) : 0,
+                'facts_count' => count($facts),
                 'summary_seconds' => $summarySeconds,
             ];
 
@@ -1276,6 +1552,9 @@ details.think .text{border:0;padding:0;margin-top:4px;color:hsl(38,22%,82%)}
 .tool-args{color:hsl(275,20%,80%)}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
+.context-controls{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:flex-end;margin:0 0 10px}
+.context-controls label{margin:0}
+.hint{color:var(--text-weak);font-size:12px;align-self:center;max-width:640px}
 [hidden]{display:none !important}
 textarea,input,select{background:var(--bg-weak);color:var(--text-strong);
   border:1px solid var(--border);border-radius:5px;padding:6px 8px;font:inherit}
@@ -1379,13 +1658,19 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php else: ?>
 <dl>
 <dt>Engine</dt><dd><?= h((string)($stats['engine'] ?? '')) ?></dd>
+<?php $statStrategy = (string)($stats['strategy'] ?? 'Summary'); ?>
+<dt>Context</dt><dd><?= h($statStrategy) ?><?= isset($stats['window']) ? ' · ' . (int)$stats['window'] . ' msgs' : '' ?></dd>
 <dt>Request tokens</dt><dd><?= ($stats['prompt_tokens'] ?? null) === null ? 'n/a' : (int)$stats['prompt_tokens'] ?></dd>
 <dt>Answer tokens</dt><dd><?= ($stats['completion_tokens'] ?? null) === null ? 'n/a' : (int)$stats['completion_tokens'] ?></dd>
 <dt>Total tokens</dt><dd><?= ($stats['total_tokens'] ?? null) === null ? 'n/a' : (int)$stats['total_tokens'] ?></dd>
 <dt>Context messages</dt><dd><?= ($stats['context_messages'] ?? null) === null ? 'n/a' : (int)$stats['context_messages'] ?></dd>
+<?php if ($statStrategy === 'Sticky facts'): ?>
+<dt>Sticky facts</dt><dd><?= (int)($stats['facts_count'] ?? 0) ?> keys</dd>
+<?php elseif ($statStrategy === 'Summary'): ?>
 <dt>Summary</dt><dd><?= empty($stats['summary_chars']) ? 'none' : (int)$stats['summary_chars'] . ' chars' ?></dd>
+<?php endif; ?>
 <?php if (($stats['summary_seconds'] ?? 0) > 0): ?>
-<dt>Summary update</dt><dd><?= number_format((float)$stats['summary_seconds'], 2) ?> s</dd>
+<dt>Context update</dt><dd><?= number_format((float)$stats['summary_seconds'], 2) ?> s</dd>
 <?php endif; ?>
 <dt>Response time</dt><dd><?= number_format((float)($stats['seconds'] ?? 0), 2) ?> s</dd>
 </dl>
@@ -1402,9 +1687,9 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <dt>Answer tokens</dt><dd><?= (int)$sessionStats['completion_tokens'] ?></dd>
 <dt>Total tokens</dt><dd><?= (int)$sessionStats['total_tokens'] ?></dd>
 <dt>Tool calls</dt><dd><?= (int)$sessionStats['tool_calls'] ?></dd>
-<dt>Summary updates</dt><dd><?= (int)$sessionStats['summary_updates'] ?></dd>
+<dt>Context updates</dt><dd><?= (int)$sessionStats['summary_updates'] ?></dd>
 <dt>Answer time</dt><dd><?= number_format((float)$sessionStats['seconds'], 2) ?> s</dd>
-<dt>Summary time</dt><dd><?= number_format((float)$sessionStats['summary_seconds'], 2) ?> s</dd>
+<dt>Context time</dt><dd><?= number_format((float)$sessionStats['summary_seconds'], 2) ?> s</dd>
 <dt>Total time</dt><dd><?= number_format((float)$sessionStats['seconds'] + (float)$sessionStats['summary_seconds'], 2) ?> s</dd>
 <?php if (!empty($sessionStats['since'])): ?>
 <dt>Since</dt><dd><?= h(gmdate('Y-m-d H:i', (int)$sessionStats['since'])) ?> UTC</dd>
@@ -1423,6 +1708,19 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </div>
 <h2>Ask</h2>
 <form method="post" action="">
+<div class="context-controls">
+<label>Context strategy
+<select name="context_strategy" id="context-strategy">
+<?php foreach (CONTEXT_STRATEGIES as $id => $label): ?>
+<option value="<?= h($id) ?>"<?= $strategy === $id ? ' selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach; ?>
+</select>
+</label>
+<label>Recent messages
+<input type="number" name="context_messages" min="<?= MIN_CONTEXT_MESSAGES ?>" max="<?= MAX_CONTEXT_MESSAGES ?>" step="1" value="<?= (int)$windowSize ?>" required>
+</label>
+<span id="strategy-hint" class="hint"></span>
+</div>
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
 <label>AI engine
 <select name="engine">
@@ -1483,6 +1781,22 @@ if (eng && temp) {
   };
   eng.addEventListener('change', syncTemperature);
   syncTemperature();
+}
+var strategySelect = document.getElementById('context-strategy');
+var strategyHint = document.getElementById('strategy-hint');
+var strategyHints = {
+  summary: 'Older messages are folded into a rolling summary; the last N messages are sent verbatim.',
+  sliding: 'Only the last N messages are sent; older messages are ignored.',
+  facts: 'Older messages are reduced to a key-value facts block; the last N messages are sent verbatim.'
+};
+var syncStrategyHint = function () {
+  if (strategySelect && strategyHint) {
+    strategyHint.textContent = strategyHints[strategySelect.value] || '';
+  }
+};
+if (strategySelect) {
+  strategySelect.addEventListener('change', syncStrategyHint);
+  syncStrategyHint();
 }
 var askTextarea = document.querySelector('textarea[name=text]');
 var askForm = askTextarea ? askTextarea.form : null;
