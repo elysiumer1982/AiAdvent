@@ -1248,6 +1248,16 @@ $maxTokensRaw = '';
 $reasoningRaw = '';
 $temperatureRaw = (string)($_SESSION['temperature'] ?? '');
 $error = null;
+$contextError = null;
+$windowInput = (string)$windowSize;
+$strategyInput = $strategy;
+
+// One-shot confirmation shown after applying context settings (PRG).
+$contextNotice = null;
+if (!empty($_SESSION['context_notice'])) {
+    $contextNotice = (string)$_SESSION['context_notice'];
+    unset($_SESSION['context_notice']);
+}
 
 if ($isPost && $loggedIn && isset($_POST['reset_stats'])) {
     try {
@@ -1260,6 +1270,25 @@ if ($isPost && $loggedIn && isset($_POST['reset_stats'])) {
     }
 }
 
+if ($isPost && $loggedIn && isset($_POST['save_context'])) {
+    $strategyRaw = trim((string)($_POST['context_strategy'] ?? ''));
+    $windowRaw = trim((string)($_POST['context_messages'] ?? ''));
+    $windowInput = $windowRaw;
+    $strategyInput = $strategyRaw;
+    try {
+        $newStrategy = parse_context_strategy($strategyRaw);
+        $newWindow = parse_context_messages($windowRaw);
+        $_SESSION['context_strategy'] = $newStrategy;
+        $_SESSION['context_messages'] = $newWindow;
+        $_SESSION['context_notice'] = 'Applied: ' . CONTEXT_STRATEGIES[$newStrategy]
+            . ' · last ' . $newWindow . ' messages.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $contextError = $e->getMessage();
+    }
+}
+
 if ($isPost && $loggedIn && isset($_POST['text'])) {
     $prompt = trim((string)$_POST['text']);
     $stopRaw = trim((string)($_POST['stop'] ?? ''));
@@ -1267,8 +1296,6 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $reasoningRaw = trim((string)($_POST['reasoning'] ?? ''));
     $temperatureRaw = trim((string)($_POST['temperature'] ?? ''));
     $engineRaw = trim((string)($_POST['engine'] ?? ''));
-    $strategyRaw = trim((string)($_POST['context_strategy'] ?? ''));
-    $windowRaw = trim((string)($_POST['context_messages'] ?? ''));
 
     if ($engineRaw !== '' && !isset(ENGINES[$engineRaw])) {
         $error = 'Unknown AI engine.';
@@ -1281,24 +1308,6 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     if (supports_temperature($engineId)) {
         $_SESSION['temperature'] = $temperatureRaw;
     }
-
-    // Context settings are remembered even when the message itself fails validation.
-    if ($strategyRaw !== '') {
-        try {
-            $strategy = parse_context_strategy($strategyRaw);
-        } catch (RuntimeException $e) {
-            $error = $e->getMessage();
-        }
-    }
-    if ($windowRaw !== '') {
-        try {
-            $windowSize = parse_context_messages($windowRaw);
-        } catch (RuntimeException $e) {
-            $error = $e->getMessage();
-        }
-    }
-    $_SESSION['context_strategy'] = $strategy;
-    $_SESSION['context_messages'] = $windowSize;
 
     if ($error === null && $prompt === '') {
         $error = 'Please enter some text.';
@@ -1515,11 +1524,12 @@ h1{font-size:20px;color:var(--text-strong);margin:0 0 12px}
 h2{font-size:16px;color:var(--text-strong);margin:16px 0 8px}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1480px}
+.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1780px}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
 #stats{background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+.right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
 .side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
 .side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 .side h2{margin:0 0 8px;font-size:14px}
@@ -1530,6 +1540,16 @@ a:hover{text-decoration:underline}
 .reset{width:100%;padding:5px 10px;font-size:12px;font-weight:400;background:transparent;
   color:var(--text-weak);border:1px solid var(--border)}
 .reset:hover{background:transparent;color:var(--danger);border-color:var(--danger)}
+#context-panel{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
+  border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+#context-panel h2{margin:0 0 8px;font-size:14px}
+#context-panel label{margin:6px 0}
+#context-panel select,#context-panel input{width:100%}
+#context-panel .apply{width:100%;padding:6px 12px;font-size:13px;margin-top:6px}
+.applied{color:var(--accent);margin:8px 0 0;font-size:12px}
+.active-context{color:var(--text-weak);margin:8px 0 0;font-size:12px}
+.active-context strong{color:var(--text-strong)}
+#context-panel .hint{display:block;margin-top:6px;max-width:none}
 .msg{padding:8px 10px;border:0;border-left:3px solid transparent;border-radius:6px}
 .msg strong{color:var(--text-strong)}
 .msg.user{background:var(--user-bg);border-left-color:var(--user)}
@@ -1552,8 +1572,6 @@ details.think .text{border:0;padding:0;margin-top:4px;color:hsl(38,22%,82%)}
 .tool-args{color:hsl(275,20%,80%)}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
-.context-controls{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:flex-end;margin:0 0 10px}
-.context-controls label{margin:0}
 .hint{color:var(--text-weak);font-size:12px;align-self:center;max-width:640px}
 [hidden]{display:none !important}
 textarea,input,select{background:var(--bg-weak);color:var(--text-strong);
@@ -1650,6 +1668,7 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php endforeach; ?>
 <?php endif; ?>
 </div>
+<div class="right">
 <div class="side">
 <aside id="stats">
 <h2>Request stats</h2>
@@ -1705,22 +1724,35 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </form>
 </aside>
 </div>
-</div>
-<h2>Ask</h2>
-<form method="post" action="">
-<div class="context-controls">
-<label>Context strategy
+<aside id="context-panel">
+<h2>Context</h2>
+<form method="post" action="" class="context-form">
+<input type="hidden" name="save_context" value="1">
+<label>Strategy
 <select name="context_strategy" id="context-strategy">
 <?php foreach (CONTEXT_STRATEGIES as $id => $label): ?>
-<option value="<?= h($id) ?>"<?= $strategy === $id ? ' selected' : '' ?>><?= h($label) ?></option>
+<option value="<?= h($id) ?>"<?= $strategyInput === $id ? ' selected' : '' ?>><?= h($label) ?></option>
 <?php endforeach; ?>
 </select>
 </label>
 <label>Recent messages
-<input type="number" name="context_messages" min="<?= MIN_CONTEXT_MESSAGES ?>" max="<?= MAX_CONTEXT_MESSAGES ?>" step="1" value="<?= (int)$windowSize ?>" required>
+<input type="number" name="context_messages" min="<?= MIN_CONTEXT_MESSAGES ?>" max="<?= MAX_CONTEXT_MESSAGES ?>" step="1" value="<?= h($windowInput) ?>" required>
 </label>
-<span id="strategy-hint" class="hint"></span>
+<button type="submit" class="apply">Apply</button>
+</form>
+<?php if ($contextError !== null): ?>
+<p class="error" role="alert"><?= h($contextError) ?></p>
+<?php endif; ?>
+<?php if ($contextNotice !== null): ?>
+<p class="applied" role="status"><?= h($contextNotice) ?></p>
+<?php endif; ?>
+<p class="active-context">Active: <strong><?= h(CONTEXT_STRATEGIES[$strategy]) ?></strong> · last <?= (int)$windowSize ?> messages</p>
+<p id="strategy-hint" class="hint"></p>
+</aside>
 </div>
+</div>
+<h2>Ask</h2>
+<form method="post" action="">
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
 <label>AI engine
 <select name="engine">
