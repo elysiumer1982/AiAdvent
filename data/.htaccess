@@ -1,9 +1,0 @@
-# Fallback conversation store. The app prefers ../ai-data outside the web root;
-# nginx ignores this file, so direct access is additionally blocked by the PHP stub.
-<IfModule mod_authz_core.c>
-    Require all denied
-</IfModule>
-<IfModule !mod_authz_core.c>
-    Order allow,deny
-    Deny from all
-</IfModule>

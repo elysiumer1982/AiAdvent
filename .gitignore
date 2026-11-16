@@ -2,8 +2,3 @@
 ftp.env
 config.php
 *.mp4
-
-# Conversation storage (kept on the server, never committed)
-data/*
-!data/.htaccess
-!data/index.html

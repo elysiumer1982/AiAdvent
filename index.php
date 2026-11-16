@@ -2,11 +2,10 @@
 declare(strict_types=1);
 
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
-// The full conversation is stored on disk and never truncated: outside the web root when
-// possible (../ai-data/), otherwise in data/ behind a PHP stub. Each request sends the last
-// N messages plus optional older-context handling chosen in the UI (rolling summary,
-// sliding window, or sticky facts).
-// Settings and login credentials come from config.php (not in git; see config.example.php).
+// Users, tasks, messages and checkpoints live in MySQL (see config.php for the connection).
+// Every prompt is assembled from three memory tiers: long-term user rules (always),
+// current-task summary (only when it is relevant to the question), and short-term messages.
+// Settings and database/login secrets come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 65536;
 const MAX_STOP_SEQUENCES = 4;
@@ -17,27 +16,24 @@ const DEFAULT_CONTEXT_MESSAGES = 100;
 const MIN_CONTEXT_MESSAGES = 1;
 const MAX_CONTEXT_MESSAGES = 200;
 const MAX_CHECKPOINTS = 20;
-const MAX_BRANCHES = 12;
-const CONTEXT_STRATEGIES = [
-    'summary' => 'Summary',
-    'sliding' => 'Sliding window',
-    'facts' => 'Sticky facts',
-];
+const MAX_TASKS = 12;
 const SUMMARY_MAX_TOKENS = 1400;
 const SUMMARY_TRANSCRIPT_MAX_CHARS = 60000;
 const SUMMARY_MESSAGE_MAX_CHARS = 4000;
-const FACTS_MAX_TOKENS = 1400;
-const FACTS_MAX_KEYS = 60;
-const FACTS_KEY_MAX_CHARS = 100;
-const FACTS_VALUE_MAX_CHARS = 400;
-const FACTS_CHUNK_CHARS = 30000;
 const MAX_TOOL_ROUNDS = 4;
 const TOOL_EXCERPT_CHARS = 600;
+
+// Seeded on first login. Passwords come from config.php; rules are the long-term memory
+// that is prepended to every prompt for that user.
+const DEFAULT_RULES = [
+    'user1' => 'Give brief answers. Use one to three short sentences, state the answer first, and stop. Do not add background, examples, or extra suggestions unless the user explicitly asks for them.',
+    'user2' => 'Give detailed answers. Explain the reasoning, include the relevant context and examples, cover edge cases, and end with practical next steps when they help.',
+];
 
 const TOOL_SYSTEM_PROMPT = <<<'TXT'
 LOCAL TOOLS
 You can call the following local tools, and you should prefer them over guessing when they are relevant:
-- find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the summary or sticky facts) for the answer to an earlier task or question.
+- find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the current-task memory) for the answer to an earlier task or question.
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
 
@@ -45,35 +41,16 @@ Use a tool whenever the answer depends on the full history, the current date/tim
 Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
 TXT;
 
-// The transcript file is a PHP stub so a direct request cannot dump JSON, even if the
-// preferred location outside the document root is unavailable.
-const STORAGE_GUARD = "<?php http_response_code(403); exit; ?>\n";
+const TASK_MEMORY_INSTRUCTION = <<<'TXT'
+You maintain the current-task memory for one chat task.
+You receive the existing task summary and the messages that have just aged out of the short-term window.
+Merge them into one updated summary of everything important about this task.
 
-const SUMMARY_INSTRUCTION = <<<'TXT'
-You maintain a running summary of a long chat about a web application.
-You receive the current summary and the messages that just fell out of the recent window.
-Merge them into one updated summary.
-
-Focus on REQUIREMENTS: how the app should work - features, UI behaviour, defaults, limits,
-data handling, deployment and security decisions, and open questions.
-Keep concrete numbers, names and rules exactly. Keep other topics only when they change how the
-app should work. Drop small talk and one-off questions.
+Focus on the task goal, requirements, decisions, constraints, names and numbers, conclusions,
+and open questions. Drop small talk and one-off remarks that do not affect the task.
+Keep the summary self-contained: it must make sense without the original messages.
 
 Write concise bullet points, at most 350 words, in English. Output only the summary.
-TXT;
-
-const STICKY_FACTS_INSTRUCTION = <<<'TXT'
-You maintain a compact key-value store of sticky facts from a long chat about a web application.
-You receive the current facts as a JSON object and messages that just fell out of the recent window.
-Return ONE updated JSON object that merges the new information into the current facts.
-
-Rules:
-- Keep facts that are still true; update changed values and drop contradicted or obsolete facts.
-- Prefer stable, reusable facts: app requirements, features, UI behaviour, defaults, limits, data handling, deployment and security decisions, user preferences, names, numbers, and open questions.
-- Use short descriptive keys (2 to 6 words). Values must be single concise strings, at most 300 characters.
-- Do not include small talk, one-off questions, or transient details.
-- Keep at most 60 facts.
-- Return only the JSON object, without markdown fences or commentary.
 TXT;
 
 // Selectable engines. All three are included in the OpenCode Go subscription.
@@ -238,7 +215,7 @@ function tool_definitions(): array
             'type' => 'function',
             'function' => [
                 'name' => 'find_task_answer',
-                'description' => 'Search the ENTIRE stored conversation history, including messages older than the recent window and messages already folded into the summary or sticky facts, for the answer to an earlier task or question. Returns the best matching messages with an excerpt.',
+                'description' => 'Search the ENTIRE stored conversation history, including messages older than the recent window and messages already folded into the current-task memory, for the answer to an earlier task or question. Returns the best matching messages with an excerpt.',
                 'parameters' => [
                     'type' => 'object',
                     'properties' => [
@@ -350,9 +327,6 @@ function tool_find_task_answer(array $args, array $context): array
     $messages = is_array($context['messages'] ?? null) ? $context['messages'] : [];
     $summary = (string)($context['summary'] ?? '');
     $upto = (int)($context['summarized_upto'] ?? 0);
-    $facts = is_array($context['facts'] ?? null) ? $context['facts'] : [];
-    $factsUpto = (int)($context['facts_upto'] ?? 0);
-    $strategy = (string)($context['strategy'] ?? 'summary');
 
     $needle = text_lower($query);
     $stopwords = [
@@ -438,7 +412,6 @@ function tool_find_task_answer(array $args, array $context): array
             'index' => $index,
             'role' => (string)($message['role'] ?? ''),
             'in_summary' => $index < $upto,
-            'in_facts' => $index < $factsUpto,
             'score' => $score,
             'excerpt' => $excerpt,
         ];
@@ -452,15 +425,12 @@ function tool_find_task_answer(array $args, array $context): array
     return [
         'query' => $query,
         'total_messages' => count($messages),
-        'context_strategy' => $strategy,
         'summarized_upto' => $upto,
         'summary_available' => $summary !== '',
-        'facts_upto' => $factsUpto,
-        'facts_available' => $facts !== [],
         'matches' => $matches,
         'note' => $matches === []
-            ? 'No stored message matched the query. The summary or sticky facts may still contain relevant context.'
-            : 'Matches come from the full stored history; in_summary/in_facts mean the message is already folded into that older-context store.',
+            ? 'No stored message matched the query. The current-task memory may still contain relevant context.'
+            : 'Matches come from the full stored history; in_summary means the message is already folded into the current-task memory.',
     ];
 }
 
@@ -687,34 +657,6 @@ function with_tool_note(string $answer, array $tools): string
     return rtrim($answer) . "\n\n" . $label . ': ' . implode(', ', $missing) . '.';
 }
 
-function storage_dir(): string
-{
-    static $dir = null;
-    if ($dir !== null) {
-        return $dir;
-    }
-
-    // Preferred: one level above the document root, so the transcript cannot be downloaded.
-    $outside = dirname(__DIR__, 2) . '/ai-data';
-    if (@is_dir($outside) && @is_writable($outside)) {
-        $dir = $outside;
-        return $dir;
-    }
-    if (!@is_dir($outside) && @mkdir($outside, 0700, true) && @is_writable($outside)) {
-        $dir = $outside;
-        return $dir;
-    }
-
-    // Fallback: inside the app directory; the PHP stub guard blocks direct access.
-    $dir = __DIR__ . '/data';
-    return $dir;
-}
-
-function storage_path(): string
-{
-    return storage_dir() . '/chat.php';
-}
-
 function default_session_stats(): array
 {
     return [
@@ -755,50 +697,25 @@ function normalize_session_stats($raw): array
     return $stats;
 }
 
-// Key-value facts are stored as a flat object: {short key: concise string value}.
-function normalize_facts($raw): array
+function json_decode_array($raw): ?array
 {
-    if (!is_array($raw)) {
-        return [];
+    if (!is_string($raw) || trim($raw) === '') {
+        return null;
     }
-    $facts = [];
-    foreach ($raw as $key => $value) {
-        if (!is_string($key) && !is_int($key)) {
-            continue;
-        }
-        $key = trim((string)$key);
-        if ($key === '' || !is_scalar($value)) {
-            continue;
-        }
-        if (is_bool($value)) {
-            $value = $value ? 'yes' : 'no';
-        }
-        $value = trim((string)$value);
-        if ($value === '') {
-            continue;
-        }
-        $facts[text_cut($key, FACTS_KEY_MAX_CHARS)] = text_cut($value, FACTS_VALUE_MAX_CHARS);
-        if (count($facts) >= FACTS_MAX_KEYS) {
-            break;
-        }
-    }
-    return $facts;
+    $data = json_decode($raw, true);
+    return is_array($data) ? $data : null;
 }
 
-function facts_block(array $facts): string
+function json_encode_col($value): ?string
 {
-    $lines = [];
-    foreach ($facts as $key => $value) {
-        $lines[] = '- ' . single_line((string)$key) . ': ' . single_line((string)$value);
+    if ($value === null) {
+        return null;
     }
-    return implode("\n", $lines);
+    $json = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    return is_string($json) ? $json : null;
 }
 
-function single_line(string $s): string
-{
-    return trim(preg_replace('/\s+/u', ' ', $s) ?? $s);
-}
-
+// Normalizes messages stored inside a checkpoint snapshot.
 function normalize_messages($raw): array
 {
     $messages = [];
@@ -811,55 +728,25 @@ function normalize_messages($raw): array
         if (!is_string($role) || !is_string($content)) {
             continue;
         }
-        $messages[] = $message;
+        $clean = ['role' => $role, 'content' => $content];
+        if (isset($message['reasoning']) && is_string($message['reasoning']) && $message['reasoning'] !== '') {
+            $clean['reasoning'] = $message['reasoning'];
+        }
+        if (isset($message['reasoning_tokens']) && is_numeric($message['reasoning_tokens'])) {
+            $clean['reasoning_tokens'] = (int)$message['reasoning_tokens'];
+        }
+        if (isset($message['tools_used']) && is_array($message['tools_used'])) {
+            $clean['tools_used'] = array_values(array_map('strval', $message['tools_used']));
+        }
+        if (isset($message['tool_activity']) && is_array($message['tool_activity'])) {
+            $clean['tool_activity'] = array_values($message['tool_activity']);
+        }
+        if (isset($message['memory']) && is_array($message['memory'])) {
+            $clean['memory'] = $message['memory'];
+        }
+        $messages[] = $clean;
     }
     return $messages;
-}
-
-// A branch is a complete conversation line: its own transcript, older-context stores,
-// strategy, window, and stats. The store file keeps every branch until it is deleted.
-function default_branch(string $name, string $strategy = 'summary', int $window = DEFAULT_CONTEXT_MESSAGES): array
-{
-    return [
-        'name' => $name,
-        'strategy' => $strategy,
-        'window' => $window,
-        'messages' => [],
-        'summary' => '',
-        'summarized_upto' => 0,
-        'facts' => [],
-        'facts_upto' => 0,
-        'last_stats' => null,
-        'session_stats' => default_session_stats(),
-        'parent' => null,
-        'checkpoint' => null,
-        'created_at' => time(),
-    ];
-}
-
-function normalize_branch($raw, string $id): array
-{
-    $raw = is_array($raw) ? $raw : [];
-    $messages = normalize_messages($raw['messages'] ?? []);
-    $name = is_string($raw['name'] ?? null) ? trim($raw['name']) : '';
-    $branch = default_branch(
-        $name !== '' ? $name : $id,
-        resolve_context_strategy($raw['strategy'] ?? null),
-        resolve_context_window($raw['window'] ?? null)
-    );
-    $upto = is_numeric($raw['summarized_upto'] ?? null) ? (int)$raw['summarized_upto'] : 0;
-    $factsUpto = is_numeric($raw['facts_upto'] ?? null) ? (int)$raw['facts_upto'] : 0;
-    $branch['messages'] = $messages;
-    $branch['summary'] = is_string($raw['summary'] ?? null) ? $raw['summary'] : '';
-    $branch['summarized_upto'] = max(0, min($upto, count($messages)));
-    $branch['facts'] = normalize_facts($raw['facts'] ?? null);
-    $branch['facts_upto'] = max(0, min($factsUpto, count($messages)));
-    $branch['last_stats'] = is_array($raw['last_stats'] ?? null) ? $raw['last_stats'] : null;
-    $branch['session_stats'] = normalize_session_stats($raw['session_stats'] ?? null);
-    $branch['parent'] = is_string($raw['parent'] ?? null) ? $raw['parent'] : null;
-    $branch['checkpoint'] = is_string($raw['checkpoint'] ?? null) ? $raw['checkpoint'] : null;
-    $branch['created_at'] = is_numeric($raw['created_at'] ?? null) ? (int)$raw['created_at'] : time();
-    return $branch;
 }
 
 function normalize_checkpoint_snapshot($raw): array
@@ -867,61 +754,16 @@ function normalize_checkpoint_snapshot($raw): array
     $raw = is_array($raw) ? $raw : [];
     $messages = normalize_messages($raw['messages'] ?? []);
     $upto = is_numeric($raw['summarized_upto'] ?? null) ? (int)$raw['summarized_upto'] : 0;
-    $factsUpto = is_numeric($raw['facts_upto'] ?? null) ? (int)$raw['facts_upto'] : 0;
     return [
         'messages' => $messages,
         'summary' => is_string($raw['summary'] ?? null) ? $raw['summary'] : '',
         'summarized_upto' => max(0, min($upto, count($messages))),
-        'facts' => normalize_facts($raw['facts'] ?? null),
-        'facts_upto' => max(0, min($factsUpto, count($messages))),
         'window' => resolve_context_window($raw['window'] ?? null),
-        'strategy' => resolve_context_strategy($raw['strategy'] ?? null),
     ];
-}
-
-function normalize_checkpoint($raw): ?array
-{
-    if (!is_array($raw)) {
-        return null;
-    }
-    $id = $raw['id'] ?? null;
-    if (!is_string($id) || $id === '') {
-        return null;
-    }
-    $snapshot = normalize_checkpoint_snapshot($raw['snapshot'] ?? []);
-    $label = is_string($raw['label'] ?? null) && trim($raw['label']) !== ''
-        ? trim($raw['label'])
-        : 'Checkpoint';
-    return [
-        'id' => $id,
-        'label' => $label,
-        'branch' => is_string($raw['branch'] ?? null) ? $raw['branch'] : 'main',
-        'at' => max(0, min(is_numeric($raw['at'] ?? null) ? (int)$raw['at'] : 0, count($snapshot['messages']))),
-        'created_at' => is_numeric($raw['created_at'] ?? null) ? (int)$raw['created_at'] : time(),
-        'snapshot' => $snapshot,
-    ];
-}
-
-function branch_name_for(array $branches): string
-{
-    $letters = range('A', 'Z');
-    $index = max(0, count($branches) - 1);
-    $suffix = $letters[$index] ?? (string)($index + 1);
-    return 'Branch ' . $suffix;
-}
-
-function new_checkpoint_id(): string
-{
-    return 'cp_' . bin2hex(random_bytes(4));
-}
-
-function new_branch_id(): string
-{
-    return 'br_' . bin2hex(random_bytes(4));
 }
 
 // Inline marker rendered at the checkpoint position. It is the control surface for
-// rewinding a line and for forking a new branch with a chosen older-context strategy.
+// rewinding a task and for forking a new task from a saved point.
 function checkpoint_html(array $cp, bool $actions): string
 {
     $id = h((string)$cp['id']);
@@ -929,137 +771,536 @@ function checkpoint_html(array $cp, bool $actions): string
     $meta = (int)$cp['at'] . ' messages · ' . h(gmdate('H:i', (int)$cp['created_at'])) . ' UTC';
     $out = '<div class="checkpoint" id="' . $id . '">'
         . '<div class="cp-head"><span class="cp-title">◆ ' . $title . '</span>'
-        . '<span class="cp-meta">' . $meta . ($actions ? '' : ' · branch point') . '</span></div>';
+        . '<span class="cp-meta">' . $meta . ($actions ? '' : ' · fork point') . '</span></div>';
     if ($actions) {
         $out .= '<div class="cp-actions">'
             . '<form method="post" action="">'
             . '<input type="hidden" name="rewind_checkpoint" value="' . $id . '">'
             . '<button type="submit" class="cp-btn">Return here</button>'
             . '</form>'
-            . '<form method="post" action="" class="cp-branch-form">'
+            . '<form method="post" action="">'
             . '<input type="hidden" name="branch_checkpoint" value="' . $id . '">'
-            . '<select name="branch_strategy" aria-label="Branch strategy">'
-            . '<option value="summary">Summary</option>'
-            . '<option value="facts">Sticky facts</option>'
-            . '</select>'
-            . '<button type="submit" class="cp-btn">Branch</button>'
+            . '<button type="submit" class="cp-btn">Fork task</button>'
             . '</form>'
             . '</div>';
     }
     return $out . '</div>';
 }
 
-// Returns every conversation line (branches), the active branch, and saved checkpoints.
-function load_state(): array
+// ---------------------------------------------------------------------------- MySQL
+
+function db_connect(array $cfg): PDO
 {
-    $defaults = [
-        'branches' => ['main' => default_branch('Main')],
-        'active_branch' => 'main',
-        'checkpoints' => [],
-    ];
+    static $pdo = null;
+    if ($pdo instanceof PDO) {
+        return $pdo;
+    }
+    $db = is_array($cfg['db'] ?? null) ? $cfg['db'] : [];
+    if (empty($db['name']) || empty($db['user'])) {
+        throw new RuntimeException('MySQL is not configured: add the "db" section to config.php.');
+    }
+    $dsn = 'mysql:host=' . (string)($db['host'] ?? 'localhost')
+        . ';port=' . (int)($db['port'] ?? 3306)
+        . ';dbname=' . (string)$db['name']
+        . ';charset=utf8mb4';
+    $pdo = new PDO($dsn, (string)$db['user'], (string)($db['pass'] ?? ''), [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+    ]);
+    return $pdo;
+}
 
-    $path = storage_path();
-    if (!@is_file($path)) {
-        return $defaults;
-    }
-    $raw = @file_get_contents($path);
-    if (!is_string($raw)) {
-        return $defaults;
-    }
-    if (str_starts_with($raw, STORAGE_GUARD)) {
-        $raw = substr($raw, strlen(STORAGE_GUARD));
-    }
-    if (trim($raw) === '') {
-        return $defaults;
-    }
-    $data = json_decode($raw, true);
-    if (!is_array($data)) {
-        return $defaults;
-    }
+function db_init(array $cfg): PDO
+{
+    $pdo = db_connect($cfg);
 
-    $branches = [];
-    if (isset($data['branches']) && is_array($data['branches']) && $data['branches'] !== []) {
-        foreach ($data['branches'] as $id => $rawBranch) {
-            if (!is_string($id) || $id === '') {
-                continue;
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_users ('
+        . 'id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,'
+        . 'username VARCHAR(64) NOT NULL UNIQUE,'
+        . 'password_hash VARCHAR(255) NOT NULL,'
+        . 'rule TEXT NOT NULL,'
+        . 'created_at INT UNSIGNED NOT NULL'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_tasks ('
+        . 'id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,'
+        . 'user_id INT UNSIGNED NOT NULL,'
+        . 'name VARCHAR(120) NOT NULL,'
+        . 'summary MEDIUMTEXT NOT NULL,'
+        . 'summarized_upto INT UNSIGNED NOT NULL DEFAULT 0,'
+        . 'window_size SMALLINT UNSIGNED NOT NULL DEFAULT 100,'
+        . 'parent_task_id INT UNSIGNED NULL,'
+        . 'checkpoint_id VARCHAR(24) NULL,'
+        . 'last_stats MEDIUMTEXT NULL,'
+        . 'session_stats MEDIUMTEXT NULL,'
+        . 'is_active TINYINT(1) NOT NULL DEFAULT 0,'
+        . 'created_at INT UNSIGNED NOT NULL,'
+        . 'updated_at INT UNSIGNED NOT NULL,'
+        . 'KEY chat_tasks_user (user_id, is_active),'
+        . 'CONSTRAINT chat_tasks_user_fk FOREIGN KEY (user_id) REFERENCES chat_users(id) ON DELETE CASCADE'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_messages ('
+        . 'id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,'
+        . 'task_id INT UNSIGNED NOT NULL,'
+        . 'role VARCHAR(16) NOT NULL,'
+        . 'content MEDIUMTEXT NOT NULL,'
+        . 'reasoning MEDIUMTEXT NULL,'
+        . 'reasoning_tokens INT NULL,'
+        . 'tools_used TEXT NULL,'
+        . 'tool_activity MEDIUMTEXT NULL,'
+        . 'memory MEDIUMTEXT NULL,'
+        . 'created_at INT UNSIGNED NOT NULL,'
+        . 'KEY chat_messages_task (task_id),'
+        . 'CONSTRAINT chat_messages_task_fk FOREIGN KEY (task_id) REFERENCES chat_tasks(id) ON DELETE CASCADE'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_checkpoints ('
+        . 'id VARCHAR(24) NOT NULL PRIMARY KEY,'
+        . 'user_id INT UNSIGNED NOT NULL,'
+        . 'task_id INT UNSIGNED NOT NULL,'
+        . 'label VARCHAR(120) NOT NULL,'
+        . 'at_count INT UNSIGNED NOT NULL,'
+        . 'snapshot MEDIUMTEXT NOT NULL,'
+        . 'created_at INT UNSIGNED NOT NULL,'
+        . 'KEY chat_checkpoints_user (user_id, task_id),'
+        . 'CONSTRAINT chat_checkpoints_user_fk FOREIGN KEY (user_id) REFERENCES chat_users(id) ON DELETE CASCADE,'
+        . 'CONSTRAINT chat_checkpoints_task_fk FOREIGN KEY (task_id) REFERENCES chat_tasks(id) ON DELETE CASCADE'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+
+    db_seed_users($pdo, $cfg);
+    return $pdo;
+}
+
+// Creates the configured accounts once. Existing accounts keep their stored rule and hash.
+function db_seed_users(PDO $pdo, array $cfg): void
+{
+    $seeds = is_array($cfg['users'] ?? null) ? $cfg['users'] : [];
+    foreach ($seeds as $username => $password) {
+        if (!is_string($username) || !is_string($password) || $username === '' || $password === '') {
+            continue;
+        }
+        $rule = DEFAULT_RULES[$username] ?? 'Answer accurately and helpfully.';
+        $stmt = $pdo->prepare('SELECT id, rule FROM chat_users WHERE username = ? LIMIT 1');
+        $stmt->execute([$username]);
+        $existing = $stmt->fetch();
+        if (is_array($existing)) {
+            if (trim((string)$existing['rule']) === '') {
+                $pdo->prepare('UPDATE chat_users SET rule = ? WHERE id = ?')
+                    ->execute([$rule, (int)$existing['id']]);
             }
-            $branches[$id] = normalize_branch($rawBranch, $id);
+            continue;
+        }
+        $pdo->prepare('INSERT INTO chat_users (username, password_hash, rule, created_at) VALUES (?, ?, ?, ?)')
+            ->execute([$username, password_hash($password, PASSWORD_DEFAULT), $rule, time()]);
+    }
+}
+
+function db_authenticate(PDO $pdo, string $user, string $pass): ?array
+{
+    $stmt = $pdo->prepare('SELECT * FROM chat_users WHERE username = ? LIMIT 1');
+    $stmt->execute([$user]);
+    $row = $stmt->fetch();
+    if (!is_array($row) || !is_string($row['password_hash'] ?? null)) {
+        return null;
+    }
+    if (!password_verify($pass, (string)$row['password_hash'])) {
+        return null;
+    }
+    return $row;
+}
+
+function db_load_user(PDO $pdo, int $id): ?array
+{
+    $stmt = $pdo->prepare('SELECT id, username, rule FROM chat_users WHERE id = ? LIMIT 1');
+    $stmt->execute([$id]);
+    $row = $stmt->fetch();
+    return is_array($row) ? $row : null;
+}
+
+function task_from_row(array $row): array
+{
+    return [
+        'id' => (int)$row['id'],
+        'name' => (string)$row['name'],
+        'summary' => (string)$row['summary'],
+        'summarized_upto' => (int)$row['summarized_upto'],
+        'window' => resolve_context_window($row['window_size'] ?? null),
+        'parent' => $row['parent_task_id'] !== null ? (int)$row['parent_task_id'] : null,
+        'checkpoint' => $row['checkpoint_id'] !== null && $row['checkpoint_id'] !== ''
+            ? (string)$row['checkpoint_id']
+            : null,
+        'last_stats' => json_decode_array($row['last_stats'] ?? null),
+        'session_stats' => normalize_session_stats(json_decode_array($row['session_stats'] ?? null)),
+        'is_active' => (int)($row['is_active'] ?? 0) === 1,
+        'created_at' => (int)$row['created_at'],
+        'messages' => [],
+    ];
+}
+
+function message_from_row(array $row): array
+{
+    $message = [
+        'id' => (int)$row['id'],
+        'role' => (string)$row['role'],
+        'content' => (string)$row['content'],
+        'created_at' => (int)$row['created_at'],
+    ];
+    if (isset($row['reasoning']) && $row['reasoning'] !== null && $row['reasoning'] !== '') {
+        $message['reasoning'] = (string)$row['reasoning'];
+    }
+    if ($row['reasoning_tokens'] !== null) {
+        $message['reasoning_tokens'] = (int)$row['reasoning_tokens'];
+    }
+    $tools = json_decode_array($row['tools_used'] ?? null);
+    if ($tools !== null) {
+        $message['tools_used'] = $tools;
+    }
+    $activity = json_decode_array($row['tool_activity'] ?? null);
+    if ($activity !== null) {
+        $message['tool_activity'] = $activity;
+    }
+    $memory = json_decode_array($row['memory'] ?? null);
+    if ($memory !== null) {
+        $message['memory'] = $memory;
+    }
+    return $message;
+}
+
+function checkpoint_from_row(array $row): array
+{
+    return [
+        'id' => (string)$row['id'],
+        'label' => (string)$row['label'],
+        'task' => (int)$row['task_id'],
+        'at' => (int)$row['at_count'],
+        'created_at' => (int)$row['created_at'],
+        'snapshot' => normalize_checkpoint_snapshot(json_decode_array($row['snapshot'] ?? null)),
+    ];
+}
+
+// Returns every task of one user (with its messages), the active task, and checkpoints.
+// Short-term memory is the recent messages of the active task; task memory is its summary.
+function load_user_state(PDO $pdo, int $userId): array
+{
+    $stmt = $pdo->prepare('SELECT * FROM chat_tasks WHERE user_id = ? ORDER BY id');
+    $stmt->execute([$userId]);
+    $tasks = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $tasks[(int)$row['id']] = task_from_row($row);
+    }
+
+    if ($tasks === []) {
+        $id = db_create_task($pdo, $userId, 'Task 1', DEFAULT_CONTEXT_MESSAGES);
+        $stmt = $pdo->prepare('SELECT * FROM chat_tasks WHERE id = ?');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch();
+        if (is_array($row)) {
+            $tasks[$id] = task_from_row($row);
         }
     }
 
-    // Migration: store files written before branching keep one line at the top level.
-    if ($branches === []) {
-        $branches['main'] = normalize_branch([
-            'name' => 'Main',
-            'messages' => $data['messages'] ?? [],
-            'summary' => $data['summary'] ?? '',
-            'summarized_upto' => $data['summarized_upto'] ?? 0,
-            'facts' => $data['facts'] ?? [],
-            'facts_upto' => $data['facts_upto'] ?? 0,
-            'last_stats' => $data['last_stats'] ?? null,
-            'session_stats' => $data['session_stats'] ?? null,
-            'strategy' => $_SESSION['context_strategy'] ?? 'summary',
-            'window' => $_SESSION['context_messages'] ?? DEFAULT_CONTEXT_MESSAGES,
-        ], 'main');
+    if ($tasks !== []) {
+        $ids = array_keys($tasks);
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare('SELECT * FROM chat_messages WHERE task_id IN (' . $in . ') ORDER BY id');
+        $stmt->execute($ids);
+        foreach ($stmt->fetchAll() as $row) {
+            $taskId = (int)$row['task_id'];
+            if (isset($tasks[$taskId])) {
+                $tasks[$taskId]['messages'][] = message_from_row($row);
+            }
+        }
     }
 
-    $active = $data['active_branch'] ?? null;
-    if (!is_string($active) || !isset($branches[$active])) {
-        $active = (string)array_key_first($branches);
+    $active = (int)array_key_first($tasks);
+    foreach ($tasks as $id => $task) {
+        if ($task['is_active']) {
+            $active = $id;
+            break;
+        }
     }
 
     $checkpoints = [];
-    foreach ((array)($data['checkpoints'] ?? []) as $rawCheckpoint) {
-        $checkpoint = normalize_checkpoint($rawCheckpoint);
-        if ($checkpoint !== null && isset($branches[$checkpoint['branch']])) {
+    $stmt = $pdo->prepare('SELECT * FROM chat_checkpoints WHERE user_id = ? ORDER BY created_at, id');
+    $stmt->execute([$userId]);
+    foreach ($stmt->fetchAll() as $row) {
+        $checkpoint = checkpoint_from_row($row);
+        if (isset($tasks[$checkpoint['task']])) {
             $checkpoints[] = $checkpoint;
         }
     }
 
     return [
-        'branches' => $branches,
-        'active_branch' => $active,
+        'tasks' => $tasks,
+        'active_task' => $active,
         'checkpoints' => $checkpoints,
     ];
 }
 
-function save_state(array $state): void
+function db_create_task(
+    PDO $pdo,
+    int $userId,
+    string $name,
+    int $window = DEFAULT_CONTEXT_MESSAGES,
+    ?int $parent = null,
+    ?string $checkpoint = null
+): int {
+    $name = trim($name);
+    if ($name === '') {
+        $name = 'Task';
+    }
+    $now = time();
+    $pdo->prepare('UPDATE chat_tasks SET is_active = 0 WHERE user_id = ?')->execute([$userId]);
+    $pdo->prepare(
+        'INSERT INTO chat_tasks (user_id, name, summary, summarized_upto, window_size, parent_task_id, checkpoint_id, is_active, created_at, updated_at)'
+        . ' VALUES (?, ?, ?, 0, ?, ?, ?, 1, ?, ?)'
+    )->execute([$userId, text_cut($name, 120), '', resolve_context_window($window), $parent, $checkpoint, $now, $now]);
+    return (int)$pdo->lastInsertId();
+}
+
+function db_set_active_task(PDO $pdo, int $userId, int $taskId): void
 {
-    $dir = storage_dir();
-    if (!@is_dir($dir) && !@mkdir($dir, 0700, true) && !@is_dir($dir)) {
-        throw new RuntimeException('Cannot create the context directory on the server.');
+    $stmt = $pdo->prepare('SELECT id FROM chat_tasks WHERE id = ? AND user_id = ? LIMIT 1');
+    $stmt->execute([$taskId, $userId]);
+    if (!$stmt->fetch()) {
+        throw new RuntimeException('That task no longer exists.');
     }
+    $pdo->prepare('UPDATE chat_tasks SET is_active = IF(id = ?, 1, 0) WHERE user_id = ?')
+        ->execute([$taskId, $userId]);
+}
 
-    $json = json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    if (!is_string($json)) {
-        throw new RuntimeException('Cannot encode the context file.');
+function db_update_task(PDO $pdo, int $taskId, array $fields): void
+{
+    $allowed = ['name', 'summary', 'summarized_upto', 'window_size', 'last_stats', 'session_stats', 'checkpoint_id'];
+    $sets = [];
+    $values = [];
+    foreach ($fields as $key => $value) {
+        if (in_array($key, $allowed, true)) {
+            $sets[] = $key . ' = ?';
+            $values[] = $value;
+        }
     }
-    $json = STORAGE_GUARD . $json;
+    if ($sets === []) {
+        return;
+    }
+    $sets[] = 'updated_at = ?';
+    $values[] = time();
+    $values[] = $taskId;
+    $pdo->prepare('UPDATE chat_tasks SET ' . implode(', ', $sets) . ' WHERE id = ?')->execute($values);
+}
 
-    $path = storage_path();
-    $handle = @fopen($path, 'c+');
-    if ($handle === false) {
-        throw new RuntimeException('Cannot open the context file for writing.');
-    }
-    try {
-        if (!flock($handle, LOCK_EX)) {
-            throw new RuntimeException('Cannot lock the context file.');
+function db_add_message(PDO $pdo, int $taskId, array $message): void
+{
+    $pdo->prepare(
+        'INSERT INTO chat_messages (task_id, role, content, reasoning, reasoning_tokens, tools_used, tool_activity, memory, created_at)'
+        . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    )->execute([
+        $taskId,
+        (string)($message['role'] ?? 'user'),
+        (string)($message['content'] ?? ''),
+        isset($message['reasoning']) ? (string)$message['reasoning'] : null,
+        isset($message['reasoning_tokens']) ? (int)$message['reasoning_tokens'] : null,
+        json_encode_col($message['tools_used'] ?? null),
+        json_encode_col($message['tool_activity'] ?? null),
+        json_encode_col($message['memory'] ?? null),
+        time(),
+    ]);
+}
+
+function db_replace_task_messages(PDO $pdo, int $taskId, array $messages): void
+{
+    $pdo->prepare('DELETE FROM chat_messages WHERE task_id = ?')->execute([$taskId]);
+    foreach ($messages as $message) {
+        if (is_array($message)) {
+            db_add_message($pdo, $taskId, $message);
         }
-        ftruncate($handle, 0);
-        rewind($handle);
-        if (fwrite($handle, $json) === false) {
-            throw new RuntimeException('Cannot write the context file.');
-        }
-        fflush($handle);
-        flock($handle, LOCK_UN);
-    } finally {
-        fclose($handle);
-    }
-    if (function_exists('chmod')) {
-        @chmod($path, 0600);
     }
 }
 
+function db_add_checkpoint(PDO $pdo, int $userId, int $taskId, array $task): void
+{
+    $count = (int)$pdo->query('SELECT COUNT(*) FROM chat_checkpoints WHERE user_id = ' . $userId)->fetchColumn();
+    if ($count >= MAX_CHECKPOINTS) {
+        throw new RuntimeException('At most ' . MAX_CHECKPOINTS . ' checkpoints are kept.');
+    }
+    $id = 'cp_' . bin2hex(random_bytes(4));
+    $label = 'Checkpoint ' . ($count + 1);
+    $snapshot = [
+        'messages' => normalize_messages($task['messages']),
+        'summary' => (string)$task['summary'],
+        'summarized_upto' => (int)$task['summarized_upto'],
+        'window' => (int)$task['window'],
+    ];
+    $pdo->prepare(
+        'INSERT INTO chat_checkpoints (id, user_id, task_id, label, at_count, snapshot, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )->execute([
+        $id,
+        $userId,
+        $taskId,
+        $label,
+        count($snapshot['messages']),
+        (string)json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        time(),
+    ]);
+}
+
+function db_get_checkpoint(PDO $pdo, int $userId, string $id): ?array
+{
+    $stmt = $pdo->prepare('SELECT * FROM chat_checkpoints WHERE id = ? AND user_id = ? LIMIT 1');
+    $stmt->execute([$id, $userId]);
+    $row = $stmt->fetch();
+    return is_array($row) ? checkpoint_from_row($row) : null;
+}
+
+function db_rewind_checkpoint(PDO $pdo, int $userId, string $id): array
+{
+    $checkpoint = db_get_checkpoint($pdo, $userId, $id);
+    if ($checkpoint === null) {
+        throw new RuntimeException('That checkpoint no longer exists.');
+    }
+    $snapshot = $checkpoint['snapshot'];
+    $taskId = (int)$checkpoint['task'];
+
+    $pdo->beginTransaction();
+    try {
+        db_replace_task_messages($pdo, $taskId, $snapshot['messages']);
+        db_update_task($pdo, $taskId, [
+            'summary' => $snapshot['summary'],
+            'summarized_upto' => $snapshot['summarized_upto'],
+            'window_size' => $snapshot['window'],
+            'last_stats' => null,
+        ]);
+        db_set_active_task($pdo, $userId, $taskId);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        throw $e;
+    }
+    return $checkpoint;
+}
+
+function db_branch_checkpoint(PDO $pdo, int $userId, string $id, string $name): array
+{
+    $checkpoint = db_get_checkpoint($pdo, $userId, $id);
+    if ($checkpoint === null) {
+        throw new RuntimeException('That checkpoint no longer exists.');
+    }
+    $count = (int)$pdo->query('SELECT COUNT(*) FROM chat_tasks WHERE user_id = ' . $userId)->fetchColumn();
+    if ($count >= MAX_TASKS) {
+        throw new RuntimeException('At most ' . MAX_TASKS . ' tasks are kept.');
+    }
+    $snapshot = $checkpoint['snapshot'];
+
+    $pdo->beginTransaction();
+    try {
+        $taskId = db_create_task($pdo, $userId, $name, $snapshot['window'], (int)$checkpoint['task'], (string)$checkpoint['id']);
+        foreach ($snapshot['messages'] as $message) {
+            db_add_message($pdo, $taskId, $message);
+        }
+        db_update_task($pdo, $taskId, [
+            'summary' => $snapshot['summary'],
+            'summarized_upto' => $snapshot['summarized_upto'],
+        ]);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        throw $e;
+    }
+    return ['id' => $taskId, 'name' => $name, 'messages' => count($snapshot['messages'])];
+}
+
+function next_task_name(array $tasks): string
+{
+    $used = [];
+    foreach ($tasks as $task) {
+        $used[text_lower((string)$task['name'])] = true;
+    }
+    $number = count($tasks) + 1;
+    while (isset($used[text_lower('Task ' . $number)])) {
+        $number++;
+    }
+    return 'Task ' . $number;
+}
+
+// Rough token estimate for a memory block (~4 characters per English token). It is used
+// only for the per-tier split shown under each answer; provider usage stays authoritative.
+function estimate_tokens(string $text): int
+{
+    $text = trim($text);
+    if ($text === '') {
+        return 0;
+    }
+    return max(1, (int)ceil(text_length($text) / 4));
+}
+
+// Current-task memory is injected only when the question shares a meaningful term with the
+// task summary, task name, or recent messages, or when it is a short follow-up that refers
+// back to them ("why?", "tell me more"). Unrelated questions skip the summary block.
+function task_memory_relevance(string $question, string $summary, string $taskName, array $recentMessages): array
+{
+    if (trim($summary) === '') {
+        return ['included' => false, 'reason' => 'no task memory yet'];
+    }
+    $stop = [
+        'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'about', 'from', 'by',
+        'at', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'do', 'does', 'did', 'have', 'has',
+        'had', 'what', 'which', 'who', 'when', 'where', 'why', 'how', 'this', 'that', 'these', 'those',
+        'it', 'its', 'i', 'you', 'he', 'she', 'we', 'they', 'me', 'my', 'your', 'our', 'their',
+        'please', 'tell', 'show', 'can', 'could', 'would', 'should', 'will', 'shall', 'may', 'might',
+        'there', 'here', 'then', 'than', 'also', 'just', 'now', 'more', 'most', 'some', 'any', 'all',
+        'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то', 'все', 'она',
+        'так', 'его', 'но', 'да', 'ты', 'к', 'у', 'же', 'вы', 'за', 'бы', 'по', 'только', 'ее',
+        'мне', 'было', 'вот', 'от', 'меня', 'еще', 'нет', 'о', 'из', 'ему', 'теперь', 'когда',
+        'даже', 'ну', 'ли', 'если', 'уже', 'или', 'ни', 'быть', 'был', 'него', 'до', 'вас', 'вам',
+        'там', 'потом', 'себя', 'ей', 'может', 'они', 'тут', 'где', 'есть', 'надо', 'ней', 'для',
+    ];
+    $terms = [];
+    foreach (preg_split('/[^\p{L}\p{N}]+/u', text_lower($question), -1, PREG_SPLIT_NO_EMPTY) as $term) {
+        if (text_length($term) < 3 || in_array($term, $stop, true)) {
+            continue;
+        }
+        $terms[$term] = true;
+    }
+    $hay = text_lower($summary . ' ' . $taskName);
+    foreach ($recentMessages as $recent) {
+        if (is_array($recent)) {
+            $hay .= ' ' . text_lower((string)($recent['content'] ?? ''));
+        }
+    }
+    $hits = [];
+    foreach (array_keys($terms) as $term) {
+        if (text_pos($hay, (string)$term) !== false) {
+            $hits[] = (string)$term;
+            if (count($hits) >= 3) {
+                break;
+            }
+        }
+    }
+    if ($hits !== []) {
+        return ['included' => true, 'reason' => 'related to this task (' . implode(', ', $hits) . ')'];
+    }
+    $words = preg_split('/\s+/u', trim($question), -1, PREG_SPLIT_NO_EMPTY);
+    $followUps = [
+        'it', 'its', 'this', 'that', 'these', 'those', 'they', 'them', 'more', 'why', 'how',
+        'also', 'next', 'continue', 'explain', 'detail', 'details',
+        'это', 'эти', 'его', 'её', 'ее', 'подробнее', 'почему', 'ещё', 'еще', 'дальше',
+    ];
+    if ($recentMessages !== [] && is_array($words) && count($words) <= 8) {
+        foreach ($words as $word) {
+            if (in_array(text_lower((string)$word), $followUps, true)) {
+                return ['included' => true, 'reason' => 'short follow-up in the active task'];
+            }
+        }
+    }
+    return ['included' => false, 'reason' => 'not related to this task'];
+}
 function text_cut(string $s, int $max): string
 {
     if (text_length($s) <= $max) {
@@ -1090,7 +1331,7 @@ function summary_transcript(array $messages): string
     return implode('', $parts);
 }
 
-// Merges messages that aged out of the window into the rolling summary.
+// Merges messages that aged out of the short-term window into the current-task memory.
 // Returns the new summary, or null when the summarizer call failed.
 function update_summary(string $summary, array $messages, array $cfg, array $engine): ?string
 {
@@ -1106,7 +1347,7 @@ function update_summary(string $summary, array $messages, array $cfg, array $eng
 
     try {
         $result = ask_ai([
-            ['role' => 'system', 'content' => SUMMARY_INSTRUCTION],
+            ['role' => 'system', 'content' => TASK_MEMORY_INSTRUCTION],
             ['role' => 'user', 'content' => $prompt],
         ], $cfg, $engine, ['max_tokens' => SUMMARY_MAX_TOKENS]);
     } catch (RuntimeException $e) {
@@ -1116,97 +1357,6 @@ function update_summary(string $summary, array $messages, array $cfg, array $eng
 
     $updated = trim($result['content']);
     return $updated === '' ? null : $updated;
-}
-
-// Splits older messages into bounded transcripts so a large backlog can be folded into facts
-// in several calls without dropping the tail.
-function facts_transcripts(array $messages): array
-{
-    $chunks = [];
-    $parts = [];
-    $length = 0;
-    foreach ($messages as $message) {
-        $content = trim((string)($message['content'] ?? ''));
-        if ($content === '') {
-            continue;
-        }
-        $content = text_cut($content, SUMMARY_MESSAGE_MAX_CHARS);
-        $role = ($message['role'] ?? '') === 'assistant' ? 'Assistant' : 'User';
-        $part = $role . ': ' . $content . "\n\n";
-        $partLength = text_length($part);
-        if ($parts !== [] && $length + $partLength > FACTS_CHUNK_CHARS) {
-            $chunks[] = implode('', $parts);
-            $parts = [];
-            $length = 0;
-        }
-        $parts[] = $part;
-        $length += $partLength;
-    }
-    if ($parts !== []) {
-        $chunks[] = implode('', $parts);
-    }
-    return $chunks;
-}
-
-// Extracts the JSON object from a model answer (tolerates code fences and stray prose).
-function parse_facts_response(string $content): ?array
-{
-    $text = trim($content);
-    if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $text, $m)) {
-        $text = trim($m[1]);
-    }
-    $start = strpos($text, '{');
-    $end = strrpos($text, '}');
-    if ($start === false || $end === false || $end < $start) {
-        return null;
-    }
-    $decoded = json_decode(substr($text, $start, $end - $start + 1), true);
-    if (!is_array($decoded)) {
-        return null;
-    }
-    if ($decoded !== [] && array_is_list($decoded)) {
-        return null;
-    }
-    return normalize_facts($decoded);
-}
-
-// Merges messages that aged out of the sliding window into the sticky facts object.
-// Returns the updated facts, or null when an extraction call failed (nothing is advanced).
-function update_facts(array $facts, array $messages, array $cfg, array $engine): ?array
-{
-    $transcripts = facts_transcripts($messages);
-    if ($transcripts === []) {
-        return $facts;
-    }
-
-    $current = normalize_facts($facts);
-    foreach ($transcripts as $transcript) {
-        $prompt = "CURRENT FACTS (JSON):\n"
-            . json_encode($current === [] ? new stdClass() : $current, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
-            . "\n\nMESSAGES TO ADD:\n"
-            . $transcript;
-
-        try {
-            $result = ask_ai([
-                ['role' => 'system', 'content' => STICKY_FACTS_INSTRUCTION],
-                ['role' => 'user', 'content' => $prompt],
-            ], $cfg, $engine, ['max_tokens' => FACTS_MAX_TOKENS]);
-        } catch (RuntimeException $e) {
-            error_log('Facts update failed: ' . $e->getMessage());
-            return null;
-        }
-
-        $parsed = parse_facts_response((string)$result['content']);
-        if ($parsed === null) {
-            error_log('Facts update returned invalid JSON: ' . text_cut((string)$result['content'], 500));
-            return null;
-        }
-        // An empty object is ignored so a formatting slip cannot wipe known facts.
-        if ($parsed !== []) {
-            $current = $parsed;
-        }
-    }
-    return $current;
 }
 
 function human_bytes(float $bytes): string
@@ -1292,36 +1442,22 @@ function supports_temperature(string $engineId): bool
     return isset(ENGINES[$engineId]['temperature_max']);
 }
 
-function parse_context_strategy(string $raw): string
-{
-    $raw = trim($raw);
-    if (!isset(CONTEXT_STRATEGIES[$raw])) {
-        throw new RuntimeException('Unknown context strategy.');
-    }
-    return $raw;
-}
-
 function parse_context_messages(string $raw): int
 {
     if (!preg_match('/^\d+$/', $raw)) {
         throw new RuntimeException(
-            'Recent messages must be a whole number between ' . MIN_CONTEXT_MESSAGES
+            'The short-term window must be a whole number between ' . MIN_CONTEXT_MESSAGES
             . ' and ' . MAX_CONTEXT_MESSAGES . '.'
         );
     }
     $value = (int)$raw;
     if ($value < MIN_CONTEXT_MESSAGES || $value > MAX_CONTEXT_MESSAGES) {
         throw new RuntimeException(
-            'Recent messages must be a whole number between ' . MIN_CONTEXT_MESSAGES
+            'The short-term window must be a whole number between ' . MIN_CONTEXT_MESSAGES
             . ' and ' . MAX_CONTEXT_MESSAGES . '.'
         );
     }
     return $value;
-}
-
-function resolve_context_strategy($value): string
-{
-    return is_string($value) && isset(CONTEXT_STRATEGIES[$value]) ? $value : 'summary';
 }
 
 function resolve_context_window($value): int
@@ -1351,15 +1487,6 @@ function resolve_engine_id(string $id, array $cfg): string
     return isset(ENGINES[$default]) ? $default : 'glm-5.3-flash';
 }
 
-function check_login(string $user, string $pass, array $cfg): bool
-{
-    $auth = $cfg['auth'] ?? null;
-    if (!is_array($auth) || empty($auth['user']) || empty($auth['pass'])) {
-        return false;
-    }
-    return hash_equals((string)$auth['user'], $user) && hash_equals((string)$auth['pass'], $pass);
-}
-
 function h(string $s): string
 {
     return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -1371,7 +1498,13 @@ if (!is_array($cfg)) {
     $cfg = [];
 }
 
-session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'secure' => true, 'httponly' => true, 'samesite' => 'Lax']);
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path' => '/',
+    'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
 session_start();
 
 if (isset($_GET['logout'])) {
@@ -1382,32 +1515,63 @@ if (isset($_GET['logout'])) {
 }
 
 $isPost = $_SERVER['REQUEST_METHOD'] === 'POST';
-$loggedIn = !empty($_SESSION['auth']);
-$loginError = null;
 
-if ($isPost && !$loggedIn && isset($_POST['login'])) {
-    if (check_login((string)($_POST['user'] ?? ''), (string)($_POST['pass'] ?? ''), $cfg)) {
-        session_regenerate_id(true);
-        $_SESSION['auth'] = true;
-        header('Location: ./');
-        exit;
-    }
-    $loginError = 'Invalid login or password.';
+$pdo = null;
+$dbError = null;
+try {
+    $pdo = db_init($cfg);
+} catch (Throwable $e) {
+    $dbError = 'Database error: ' . $e->getMessage();
 }
 
-$state = load_state();
-$activeBranchId = (string)$state['active_branch'];
-$activeBranch = $state['branches'][$activeBranchId];
-$history = $activeBranch['messages'];
-$stats = $activeBranch['last_stats'];
-$sessionStats = $activeBranch['session_stats'];
-$engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
-$strategy = resolve_context_strategy($activeBranch['strategy'] ?? null);
-$windowSize = resolve_context_window($activeBranch['window'] ?? null);
-// Keep the session in sync so a fresh store and the Context panel show the active line.
-$_SESSION['context_strategy'] = $strategy;
-$_SESSION['context_messages'] = $windowSize;
+$user = null;
+$loggedIn = false;
+if (!empty($_SESSION['uid']) && $pdo !== null) {
+    $user = db_load_user($pdo, (int)$_SESSION['uid']);
+    $loggedIn = $user !== null;
+    if (!$loggedIn) {
+        $_SESSION = [];
+    }
+}
 
+$loginError = null;
+if ($isPost && !$loggedIn && isset($_POST['login'])) {
+    if ($pdo === null) {
+        $loginError = $dbError ?? 'Database is unavailable.';
+    } else {
+        $row = db_authenticate(
+            $pdo,
+            trim((string)($_POST['user'] ?? '')),
+            (string)($_POST['pass'] ?? '')
+        );
+        if ($row !== null) {
+            session_regenerate_id(true);
+            $_SESSION['uid'] = (int)$row['id'];
+            header('Location: ./');
+            exit;
+        }
+        $loginError = 'Invalid login or password.';
+    }
+}
+
+$state = null;
+$activeTaskId = null;
+$activeTask = null;
+$history = [];
+$stats = null;
+$sessionStats = default_session_stats();
+$windowSize = DEFAULT_CONTEXT_MESSAGES;
+if ($user !== null && $pdo !== null) {
+    $state = load_user_state($pdo, (int)$user['id']);
+    $activeTaskId = (int)$state['active_task'];
+    $activeTask = $state['tasks'][$activeTaskId];
+    $history = $activeTask['messages'];
+    $stats = $activeTask['last_stats'];
+    $sessionStats = $activeTask['session_stats'];
+    $windowSize = $activeTask['window'];
+}
+
+$engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
 $prompt = '';
 $stopRaw = '';
 $maxTokensRaw = '';
@@ -1416,9 +1580,8 @@ $temperatureRaw = (string)($_SESSION['temperature'] ?? '');
 $error = null;
 $contextError = null;
 $windowInput = (string)$windowSize;
-$strategyInput = $strategy;
 
-// One-shot confirmation shown after applying context settings (PRG).
+// One-shot confirmation shown after applying memory or task settings (PRG).
 $contextNotice = null;
 if (!empty($_SESSION['context_notice'])) {
     $contextNotice = (string)$_SESSION['context_notice'];
@@ -1432,172 +1595,92 @@ if (!empty($_SESSION['branch_notice'])) {
 
 if ($isPost && $loggedIn && isset($_POST['reset_stats'])) {
     try {
-        $state['branches'][$activeBranchId]['session_stats'] = default_session_stats();
-        save_state($state);
+        db_update_task($pdo, $activeTaskId, ['session_stats' => json_encode(default_session_stats())]);
         header('Location: ./', true, 303);
         exit;
-    } catch (RuntimeException $e) {
+    } catch (Throwable $e) {
         $error = $e->getMessage();
     }
 }
 
-if ($isPost && $loggedIn && isset($_POST['save_context'])) {
-    $strategyRaw = trim((string)($_POST['context_strategy'] ?? ''));
+if ($isPost && $loggedIn && isset($_POST['save_window'])) {
     $windowRaw = trim((string)($_POST['context_messages'] ?? ''));
     $windowInput = $windowRaw;
-    $strategyInput = $strategyRaw;
     try {
-        $newStrategy = parse_context_strategy($strategyRaw);
         $newWindow = parse_context_messages($windowRaw);
-        $_SESSION['context_strategy'] = $newStrategy;
-        $_SESSION['context_messages'] = $newWindow;
-        // Context settings belong to the active branch, not to the whole store.
-        $state['branches'][$activeBranchId]['strategy'] = $newStrategy;
-        $state['branches'][$activeBranchId]['window'] = $newWindow;
-        save_state($state);
-        $_SESSION['context_notice'] = 'Applied: ' . CONTEXT_STRATEGIES[$newStrategy]
-            . ' · last ' . $newWindow . ' messages · ' . (string)$state['branches'][$activeBranchId]['name'] . '.';
+        db_update_task($pdo, $activeTaskId, ['window_size' => $newWindow]);
+        $_SESSION['context_notice'] = 'Short-term window: last ' . $newWindow
+            . ' messages on ' . (string)$activeTask['name'] . '.';
         header('Location: ./', true, 303);
         exit;
-    } catch (RuntimeException $e) {
+    } catch (Throwable $e) {
         $contextError = $e->getMessage();
+    }
+}
+
+if ($isPost && $loggedIn && isset($_POST['switch_task'])) {
+    try {
+        db_set_active_task($pdo, (int)$user['id'], (int)$_POST['switch_task']);
+        header('Location: ./', true, 303);
+        exit;
+    } catch (Throwable $e) {
+        $error = $e->getMessage();
+    }
+}
+
+if ($isPost && $loggedIn && isset($_POST['new_task'])) {
+    try {
+        $name = trim((string)($_POST['task_name'] ?? ''));
+        if ($name === '') {
+            $name = next_task_name($state['tasks']);
+        }
+        db_create_task($pdo, (int)$user['id'], $name, $windowSize);
+        $_SESSION['branch_notice'] = 'Created task: ' . text_cut($name, 120) . '.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (Throwable $e) {
+        $error = $e->getMessage();
     }
 }
 
 // --------------------------------------------------------------------- checkpoints
 if ($isPost && $loggedIn && isset($_POST['create_checkpoint'])) {
     try {
-        $line = $state['branches'][$activeBranchId];
-        if ($line['messages'] === []) {
+        if ($activeTask['messages'] === []) {
             throw new RuntimeException('Ask at least one question before creating a checkpoint.');
         }
-        if (count($state['checkpoints']) >= MAX_CHECKPOINTS) {
-            throw new RuntimeException('At most ' . MAX_CHECKPOINTS . ' checkpoints are kept.');
-        }
+        db_add_checkpoint($pdo, (int)$user['id'], $activeTaskId, $activeTask);
         $number = count($state['checkpoints']) + 1;
-        $state['checkpoints'][] = [
-            'id' => new_checkpoint_id(),
-            'label' => 'Checkpoint ' . $number,
-            'branch' => $activeBranchId,
-            'at' => count($line['messages']),
-            'created_at' => time(),
-            'snapshot' => [
-                'messages' => $line['messages'],
-                'summary' => $line['summary'],
-                'summarized_upto' => $line['summarized_upto'],
-                'facts' => $line['facts'],
-                'facts_upto' => $line['facts_upto'],
-                'window' => $line['window'],
-                'strategy' => $line['strategy'],
-            ],
-        ];
-        save_state($state);
-        $_SESSION['branch_notice'] = 'Checkpoint ' . $number . ' saved: ' . count($line['messages'])
-            . ' messages on ' . (string)$line['name'] . '.';
+        $_SESSION['branch_notice'] = 'Checkpoint ' . $number . ' saved: '
+            . count($activeTask['messages']) . ' messages on ' . (string)$activeTask['name'] . '.';
         header('Location: ./', true, 303);
         exit;
-    } catch (RuntimeException $e) {
+    } catch (Throwable $e) {
         $error = $e->getMessage();
     }
 }
 
 if ($isPost && $loggedIn && isset($_POST['rewind_checkpoint'])) {
     try {
-        $wanted = (string)$_POST['rewind_checkpoint'];
-        $checkpoint = null;
-        foreach ($state['checkpoints'] as $candidate) {
-            if ($candidate['id'] === $wanted) {
-                $checkpoint = $candidate;
-                break;
-            }
-        }
-        if ($checkpoint === null) {
-            throw new RuntimeException('That checkpoint no longer exists.');
-        }
-        $branchId = $checkpoint['branch'];
-        $snapshot = $checkpoint['snapshot'];
-        $line = $state['branches'][$branchId];
-        $line['messages'] = $snapshot['messages'];
-        $line['summary'] = $snapshot['summary'];
-        $line['summarized_upto'] = $snapshot['summarized_upto'];
-        $line['facts'] = $snapshot['facts'];
-        $line['facts_upto'] = $snapshot['facts_upto'];
-        $line['window'] = $snapshot['window'];
-        $line['strategy'] = $snapshot['strategy'];
-        $line['last_stats'] = null;
-        $state['branches'][$branchId] = $line;
-        $state['active_branch'] = $branchId;
-        $_SESSION['context_strategy'] = $line['strategy'];
-        $_SESSION['context_messages'] = $line['window'];
-        save_state($state);
+        $checkpoint = db_rewind_checkpoint($pdo, (int)$user['id'], (string)$_POST['rewind_checkpoint']);
         $_SESSION['branch_notice'] = 'Returned to ' . (string)$checkpoint['label'] . ': '
-            . count($snapshot['messages']) . ' messages restored on ' . (string)$line['name'] . '.';
+            . count($checkpoint['snapshot']['messages']) . ' messages restored.';
         header('Location: ./', true, 303);
         exit;
-    } catch (RuntimeException $e) {
+    } catch (Throwable $e) {
         $error = $e->getMessage();
     }
 }
 
 if ($isPost && $loggedIn && isset($_POST['branch_checkpoint'])) {
     try {
-        $wanted = (string)$_POST['branch_checkpoint'];
-        $checkpoint = null;
-        foreach ($state['checkpoints'] as $candidate) {
-            if ($candidate['id'] === $wanted) {
-                $checkpoint = $candidate;
-                break;
-            }
-        }
-        if ($checkpoint === null) {
-            throw new RuntimeException('That checkpoint no longer exists.');
-        }
-        if (count($state['branches']) >= MAX_BRANCHES) {
-            throw new RuntimeException('At most ' . MAX_BRANCHES . ' branches are kept.');
-        }
-        $branchStrategy = parse_context_strategy(trim((string)($_POST['branch_strategy'] ?? '')));
-        $snapshot = $checkpoint['snapshot'];
-        $branchId = new_branch_id();
-        $line = default_branch(branch_name_for($state['branches']), $branchStrategy, $snapshot['window']);
-        $line['messages'] = $snapshot['messages'];
-        $line['summary'] = $snapshot['summary'];
-        $line['summarized_upto'] = $snapshot['summarized_upto'];
-        $line['facts'] = $snapshot['facts'];
-        $line['facts_upto'] = $snapshot['facts_upto'];
-        $line['parent'] = $checkpoint['branch'];
-        $line['checkpoint'] = $checkpoint['id'];
-        $line['created_at'] = time();
-        $state['branches'][$branchId] = $line;
-        $state['active_branch'] = $branchId;
-        $_SESSION['context_strategy'] = $line['strategy'];
-        $_SESSION['context_messages'] = $line['window'];
-        save_state($state);
-        $_SESSION['branch_notice'] = 'Created ' . (string)$line['name'] . ' · '
-            . CONTEXT_STRATEGIES[$line['strategy']] . ' from ' . (string)$checkpoint['label']
-            . ' (' . count($snapshot['messages']) . ' messages).';
+        $name = next_task_name($state['tasks']);
+        $task = db_branch_checkpoint($pdo, (int)$user['id'], (string)$_POST['branch_checkpoint'], $name);
+        $_SESSION['branch_notice'] = 'Forked ' . $task['name'] . ' from the checkpoint ('
+            . (int)$task['messages'] . ' messages).';
         header('Location: ./', true, 303);
         exit;
-    } catch (RuntimeException $e) {
-        $error = $e->getMessage();
-    }
-}
-
-if ($isPost && $loggedIn && isset($_POST['switch_branch'])) {
-    try {
-        $wanted = (string)$_POST['switch_branch'];
-        if (!isset($state['branches'][$wanted])) {
-            throw new RuntimeException('That branch no longer exists.');
-        }
-        $line = $state['branches'][$wanted];
-        $state['active_branch'] = $wanted;
-        $_SESSION['context_strategy'] = $line['strategy'];
-        $_SESSION['context_messages'] = $line['window'];
-        save_state($state);
-        $_SESSION['branch_notice'] = 'Switched to ' . (string)$line['name'] . ' · '
-            . CONTEXT_STRATEGIES[$line['strategy']] . ' · ' . count($line['messages']) . ' messages.';
-        header('Location: ./', true, 303);
-        exit;
-    } catch (RuntimeException $e) {
+    } catch (Throwable $e) {
         $error = $e->getMessage();
     }
 }
@@ -1645,18 +1728,16 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 @set_time_limit(2 * (int)($cfg['timeout'] ?? 60) + 60);
             }
 
-            // Build older context according to the selected strategy. The window itself is
-            // always the newest $windowSize messages; this block only handles what is older.
+            // Assemble the three memory tiers. Short-term memory is the newest window;
+            // task memory is the summary of everything older; long-term memory is the user rule.
             $total = count($conversation);
             $cutoff = max(0, $total - $windowSize);
-            $summary = (string)$state['branches'][$activeBranchId]['summary'];
-            $summarizedUpto = (int)$state['branches'][$activeBranchId]['summarized_upto'];
-            $facts = normalize_facts($state['branches'][$activeBranchId]['facts'] ?? null);
-            $factsUpto = (int)$state['branches'][$activeBranchId]['facts_upto'];
+            $summary = (string)$activeTask['summary'];
+            $summarizedUpto = (int)$activeTask['summarized_upto'];
             $summarySeconds = 0.0;
             $summaryUpdated = false;
 
-            if ($strategy === 'summary' && $cutoff > $summarizedUpto) {
+            if ($cutoff > $summarizedUpto) {
                 $older = array_slice($conversation, $summarizedUpto, $cutoff - $summarizedUpto);
                 $summaryStarted = microtime(true);
                 $updated = update_summary($summary, $older, $cfg, ENGINES[$engineId]);
@@ -1665,57 +1746,62 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     $summaryUpdated = true;
                     $summary = $updated;
                     $summarizedUpto = $cutoff;
-                    $state['branches'][$activeBranchId]['summary'] = $summary;
-                    $state['branches'][$activeBranchId]['summarized_upto'] = $summarizedUpto;
-                    // Persist older context even if the main request fails later.
+                    $activeTask['summary'] = $summary;
+                    $activeTask['summarized_upto'] = $summarizedUpto;
                     try {
-                        save_state($state);
-                    } catch (RuntimeException $e) {
-                        error_log('Cannot save summary: ' . $e->getMessage());
-                    }
-                }
-            } elseif ($strategy === 'facts' && $cutoff > $factsUpto) {
-                $older = array_slice($conversation, $factsUpto, $cutoff - $factsUpto);
-                $factsStarted = microtime(true);
-                $updatedFacts = update_facts($facts, $older, $cfg, ENGINES[$engineId]);
-                $summarySeconds = microtime(true) - $factsStarted;
-                if ($updatedFacts !== null) {
-                    $summaryUpdated = true;
-                    $facts = $updatedFacts;
-                    $factsUpto = $cutoff;
-                    $state['branches'][$activeBranchId]['facts'] = $facts;
-                    $state['branches'][$activeBranchId]['facts_upto'] = $factsUpto;
-                    try {
-                        save_state($state);
-                    } catch (RuntimeException $e) {
-                        error_log('Cannot save facts: ' . $e->getMessage());
+                        db_update_task($pdo, $activeTaskId, [
+                            'summary' => $summary,
+                            'summarized_upto' => $summarizedUpto,
+                        ]);
+                    } catch (Throwable $e) {
+                        error_log('Cannot save task memory: ' . $e->getMessage());
                     }
                 }
             }
 
-            // Send the recent window plus whatever older context this strategy keeps. If an
-            // update failed, start at its last stored position so no message is silently dropped.
-            $system = TOOL_SYSTEM_PROMPT;
-            if ($strategy === 'summary') {
-                $windowStart = max(0, min($cutoff, $summarizedUpto));
-                if ($summary !== '') {
-                    $system .= "\n\nSUMMARY OF THE EARLIER CONVERSATION (before the last "
-                        . $windowSize . " messages; use it as context, do not repeat it verbatim):\n"
-                        . $summary;
-                }
-            } elseif ($strategy === 'facts') {
-                $windowStart = max(0, min($cutoff, $factsUpto));
-                if ($facts !== []) {
-                    $system .= "\n\nSTICKY FACTS FROM THE EARLIER CONVERSATION (key-value reference from before the last "
-                        . $windowSize . " messages; keep them consistent unless the current request changes them):\n"
-                        . facts_block($facts);
-                }
-            } else {
-                $windowStart = $cutoff;
+            $relevance = task_memory_relevance($prompt, $summary, (string)$activeTask['name'], array_slice($history, -8));
+            $taskMemoryIncluded = $relevance['included'];
+            $taskReason = (string)$relevance['reason'];
+            if ($summaryUpdated && !$taskMemoryIncluded) {
+                $taskReason = 'summary updated, but not related to this question';
+            }
+
+            $longTermBlock = "LONG-TERM MEMORY - USER RULES (always apply):\n" . (string)$user['rule'];
+            $taskBlock = '';
+            if ($taskMemoryIncluded && $summary !== '') {
+                $taskBlock = "CURRENT TASK MEMORY - SUMMARY OF EARLIER CONTEXT FOR THIS TASK"
+                    . " (use it when relevant; do not repeat it verbatim):\n" . $summary;
+            }
+            // If a task-memory update failed, start at its last stored position so no message
+            // is silently dropped; the short-term window can grow beyond N in that case.
+            $windowStart = max(0, min($cutoff, $summarizedUpto));
+            $shortTerm = array_slice($conversation, $windowStart);
+
+            $system = TOOL_SYSTEM_PROMPT . "\n\n" . $longTermBlock;
+            if ($taskBlock !== '') {
+                $system .= "\n\n" . $taskBlock;
             }
             $apiMessages = [['role' => 'system', 'content' => $system]];
-            $apiMessages = array_merge($apiMessages, array_slice($conversation, $windowStart));
-            $contextMessages = $total - $windowStart;
+            $apiMessages = array_merge($apiMessages, $shortTerm);
+            $contextMessages = count($shortTerm);
+
+            $shortTermTokens = 0;
+            foreach ($shortTerm as $memoryMessage) {
+                $shortTermTokens += estimate_tokens((string)($memoryMessage['content'] ?? ''));
+            }
+            $taskTokens = $taskBlock !== '' ? estimate_tokens($taskBlock) : 0;
+            $longTermTokens = estimate_tokens($longTermBlock);
+            $memory = [
+                'short_term' => $shortTermTokens,
+                'task' => $taskTokens,
+                'long_term' => $longTermTokens,
+                'total' => $shortTermTokens + $taskTokens + $longTermTokens,
+                'task_included' => $taskBlock !== '',
+                'task_reason' => $taskReason,
+                'task_chars' => $summary !== '' ? text_length($summary) : 0,
+                'window' => $windowSize,
+                'estimated' => true,
+            ];
 
             $result = ask_with_tools($apiMessages, $cfg, ENGINES[$engineId], [
                 'stop' => $stop,
@@ -1726,42 +1812,42 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'messages' => $conversation,
                 'summary' => $summary,
                 'summarized_upto' => $summarizedUpto,
-                'facts' => $facts,
-                'facts_upto' => $factsUpto,
-                'strategy' => $strategy,
             ]);
             $toolsUsed = $result['tools_used'];
             $answer = with_tool_note($result['content'], $toolsUsed);
             $usage = $result['usage'];
             $reasoning = $result['reasoning'];
 
-            $conversation[] = [
+            $assistant = [
                 'role' => 'assistant',
                 'content' => $answer,
                 'reasoning' => $reasoning,
                 'reasoning_tokens' => token_count($usage['completion_tokens_details']['reasoning_tokens'] ?? null),
                 'tools_used' => $toolsUsed,
                 'tool_activity' => $result['tool_activity'],
+                'memory' => $memory,
             ];
-            $state['branches'][$activeBranchId]['messages'] = $conversation;
+            $conversation[] = $assistant;
+            db_add_message($pdo, $activeTaskId, ['role' => 'user', 'content' => $prompt]);
+            db_add_message($pdo, $activeTaskId, $assistant);
+
             $promptTokens = token_count($usage['prompt_tokens'] ?? null);
             $completionTokens = token_count($usage['completion_tokens'] ?? null);
             $totalTokens = token_count($usage['total_tokens'] ?? null);
-            $state['branches'][$activeBranchId]['last_stats'] = [
+            $lastStats = [
                 'engine' => ENGINES[$engineId]['label'],
                 'prompt_tokens' => $promptTokens,
                 'completion_tokens' => $completionTokens,
                 'total_tokens' => $totalTokens,
                 'seconds' => $result['duration'],
                 'context_messages' => $contextMessages,
-                'strategy' => CONTEXT_STRATEGIES[$strategy],
                 'window' => $windowSize,
                 'summary_chars' => $summary !== '' ? text_length($summary) : 0,
-                'facts_count' => count($facts),
                 'summary_seconds' => $summarySeconds,
+                'memory' => $memory,
             ];
 
-            $sessionStats = normalize_session_stats($state['branches'][$activeBranchId]['session_stats'] ?? null);
+            $sessionStats = normalize_session_stats($activeTask['session_stats'] ?? null);
             $now = time();
             $sessionStats['turns']++;
             foreach (['prompt_tokens' => $promptTokens, 'completion_tokens' => $completionTokens, 'total_tokens' => $totalTokens] as $key => $value) {
@@ -1779,13 +1865,15 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 $sessionStats['since'] = $now;
             }
             $sessionStats['updated_at'] = $now;
-            $state['branches'][$activeBranchId]['session_stats'] = $sessionStats;
-            save_state($state);
+            db_update_task($pdo, $activeTaskId, [
+                'last_stats' => json_encode($lastStats, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'session_stats' => json_encode($sessionStats),
+            ]);
 
             // Redirect so a reload does not resubmit the message; the chat itself persists.
             header('Location: ./', true, 303);
             exit;
-        } catch (RuntimeException $e) {
+        } catch (Throwable $e) {
             $error = $e->getMessage();
         }
     }
@@ -1852,10 +1940,12 @@ a:hover{text-decoration:underline}
 .bb-chip.active{border-color:var(--accent);color:var(--accent);background:hsl(62,60%,11%)}
 .bb-chip .sub{font-weight:400;font-size:11.5px;color:var(--text-weak)}
 .bb-chip.active .sub{color:hsl(62,45%,70%)}
-.bb-new{margin:0 0 0 auto}
-.bb-new button{background:transparent;color:var(--accent);border:1px dashed hsl(62,45%,45%);
+.bb-new{margin:0 0 0 auto;display:flex;gap:6px;align-items:center}
+.bb-new input{width:150px;padding:3px 8px;font-size:12px}
+.bb-new button,.bb-cp button{background:transparent;color:var(--accent);border:1px dashed hsl(62,45%,45%);
   border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer}
-.bb-new button:hover{background:hsl(62,50%,12%)}
+.bb-new button:hover,.bb-cp button:hover{background:hsl(62,50%,12%)}
+.bb-cp{margin:0}
 .branch-notice{color:var(--accent);margin:0 0 8px;font-size:12.5px}
 .checkpoint{border:1px dashed hsl(62,45%,42%);background:hsl(62,30%,9%);border-radius:6px;
   padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between}
@@ -1891,6 +1981,20 @@ a:hover{text-decoration:underline}
 .active-context{color:var(--text-weak);margin:8px 0 0;font-size:12px}
 .active-context strong{color:var(--text-strong)}
 #context-panel .hint{display:block;margin-top:6px;max-width:none}
+#context-panel .mem-facts{font-size:12px;margin:0 0 8px}
+#context-panel .mem-facts dt{font-size:11.5px}
+#context-panel .mem-facts dd{font-size:12px}
+.rule-box{margin:0 0 8px;padding:6px 8px;background:hsl(205,25%,12%);border-left:3px solid var(--user);
+  border-radius:6px;font-size:12px;color:var(--text)}
+.rule-box strong{color:var(--user);font-size:11.5px;letter-spacing:.04em;text-transform:uppercase}
+details.task-memory{margin:0 0 4px;padding:6px 8px;background:var(--ai-bg);border-left:3px solid var(--ai);
+  border-radius:6px;font-size:12px}
+details.task-memory summary{cursor:pointer;color:var(--ai);font-weight:600}
+details.task-memory .text{margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap}
+.mem-usage{margin:8px 0 0;padding:5px 8px;border-top:1px dashed var(--border);color:var(--text-weak);font-size:11.5px}
+.mem-usage strong{color:var(--ai);font-size:11.5px;letter-spacing:.03em;text-transform:uppercase}
+.mem-usage .mem-note{display:block;margin-top:2px;color:var(--text-weak)}
+.who strong{color:var(--text-strong)}
 .msg{padding:8px 10px;border:0;border-left:3px solid transparent;border-radius:6px}
 .msg strong{color:var(--text-strong)}
 .msg.user{background:var(--user-bg);border-left-color:var(--user)}
@@ -1935,11 +2039,16 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 </head>
 <body>
 <div class="topbar">
-<?php if ($loggedIn): ?><a href="?logout=1">Log out</a><?php else: ?><span></span><?php endif; ?>
+<?php if ($loggedIn && $user !== null): ?>
+<span class="who">Signed in as <strong><?= h((string)$user['username']) ?></strong> · <a href="?logout=1">Log out</a></span>
+<?php else: ?><span></span><?php endif; ?>
 <span class="disk<?= $diskLow ? ' low' : '' ?>"><?= h($diskText) ?></span>
 </div>
 <?php if (!$loggedIn): ?>
 <h1>Login</h1>
+<?php if ($dbError !== null): ?>
+<p class="error"><?= h($dbError) ?></p>
+<?php endif; ?>
 <form method="post" action="">
 <input type="hidden" name="login" value="1">
 <label>Login <input name="user" required autocomplete="username"></label>
@@ -1953,9 +2062,9 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <h1>Chat</h1>
 <?php
 $checkpointMarkers = [];
-$forkCheckpointId = (string)($state['branches'][$activeBranchId]['checkpoint'] ?? '');
+$forkCheckpointId = (string)($activeTask['checkpoint'] ?? '');
 foreach ($state['checkpoints'] as $checkpoint) {
-    $isHere = $checkpoint['branch'] === $activeBranchId;
+    $isHere = $checkpoint['task'] === $activeTaskId;
     $isFork = $forkCheckpointId !== '' && $checkpoint['id'] === $forkCheckpointId;
     if ($isHere || $isFork) {
         $checkpointMarkers[(int)$checkpoint['at']][] = ['cp' => $checkpoint, 'actions' => $isHere];
@@ -1968,21 +2077,25 @@ foreach ($state['checkpoints'] as $checkpoint) {
 <p class="branch-notice" role="status"><?= h($branchNotice) ?></p>
 <?php endif; ?>
 <div id="branch-bar">
-<span class="bb-label">Branches</span>
-<?php foreach ($state['branches'] as $branchKey => $branchLine): ?>
+<span class="bb-label">Tasks</span>
+<?php foreach ($state['tasks'] as $taskKey => $taskLine): ?>
 <form method="post" action="" class="bb-form">
-<input type="hidden" name="switch_branch" value="<?= h((string)$branchKey) ?>">
-<button type="submit" class="bb-chip<?= $branchKey === $activeBranchId ? ' active' : '' ?>"<?= $branchKey === $activeBranchId ? ' aria-current="true"' : '' ?>><?= h((string)$branchLine['name']) ?><span class="sub">· <?= h(CONTEXT_STRATEGIES[$branchLine['strategy']]) ?> · <?= count($branchLine['messages']) ?> msgs</span></button>
+<input type="hidden" name="switch_task" value="<?= h((string)$taskKey) ?>">
+<button type="submit" class="bb-chip<?= $taskKey === $activeTaskId ? ' active' : '' ?>"<?= $taskKey === $activeTaskId ? ' aria-current="true"' : '' ?>><?= h((string)$taskLine['name']) ?><span class="sub">· <?= count($taskLine['messages']) ?> msgs · <?= (int)$taskLine['summarized_upto'] ?> in memory</span></button>
 </form>
 <?php endforeach; ?>
-<form method="post" action="" class="bb-new"><button type="submit" name="create_checkpoint" value="1">◆ New checkpoint</button></form>
+<form method="post" action="" class="bb-new">
+<input type="text" name="task_name" maxlength="120" placeholder="New task name" aria-label="New task name">
+<button type="submit" name="new_task" value="1">+ New task</button>
+</form>
+<form method="post" action="" class="bb-cp"><button type="submit" name="create_checkpoint" value="1">◆ Checkpoint</button></form>
 </div>
 <div id="chat">
 <?php foreach ($checkpointMarkers[0] ?? [] as $marker): ?>
 <?= checkpoint_html($marker['cp'], $marker['actions']) ?>
 <?php endforeach; ?>
 <?php if ($history === []): ?>
-<p class="empty"><em>No messages yet. The conversation is stored on the server and kept across reloads.</em></p>
+<p class="empty"><em>No messages yet. This task is stored in MySQL for <?= h((string)$user['username']) ?> and kept across reloads.</em></p>
 <?php else: ?>
 <?php foreach ($history as $msgIndex => $message): ?>
 <?php if (!is_array($message)) { continue; } ?>
@@ -2033,6 +2146,17 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php if (($message['role'] ?? '') === 'assistant' && ($message['content'] ?? '') === ''): ?>
 <p class="empty"><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
 <?php endif; ?>
+<?php if (($message['role'] ?? '') === 'assistant' && is_array($message['memory'] ?? null)): ?>
+<?php $mem = $message['memory']; ?>
+<div class="mem-usage" role="note">
+<strong>Memory tokens:</strong> short-term <?= (int)($mem['short_term'] ?? 0) ?> · current task <?= (int)($mem['task'] ?? 0) ?> · long-term <?= (int)($mem['long_term'] ?? 0) ?> · total <?= (int)($mem['total'] ?? 0) ?> (est.)
+<?php if (empty($mem['task_included'])): ?>
+<span class="mem-note">Current task memory omitted — <?= h((string)($mem['task_reason'] ?? 'not related')) ?>.</span>
+<?php else: ?>
+<span class="mem-note">Current task memory included — <?= h((string)($mem['task_reason'] ?? '')) ?>.</span>
+<?php endif; ?>
+</div>
+<?php endif; ?>
 </div>
 <?php foreach ($checkpointMarkers[$msgIndex + 1] ?? [] as $marker): ?>
 <?= checkpoint_html($marker['cp'], $marker['actions']) ?>
@@ -2050,18 +2174,18 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php else: ?>
 <dl>
 <dt>Engine</dt><dd><?= h((string)($stats['engine'] ?? '')) ?></dd>
-<dt>Branch</dt><dd><?= h((string)$activeBranch['name']) ?> · <?= h(CONTEXT_STRATEGIES[$strategy]) ?></dd>
-<?php $statStrategy = (string)($stats['strategy'] ?? 'Summary'); ?>
-<dt>Context</dt><dd><?= h($statStrategy) ?><?= isset($stats['window']) ? ' · ' . (int)$stats['window'] . ' msgs' : '' ?></dd>
+<dt>Task</dt><dd><?= h((string)$activeTask['name']) ?></dd>
+<dt>Short-term window</dt><dd><?= (int)$windowSize ?> msgs</dd>
+<?php $statMemory = is_array($stats['memory'] ?? null) ? $stats['memory'] : []; ?>
+<dt>Memory tokens</dt><dd><?= (int)($statMemory['total'] ?? 0) ?> (est.)</dd>
+<dt>Short-term</dt><dd><?= (int)($statMemory['short_term'] ?? 0) ?></dd>
+<dt>Current task</dt><dd><?= (int)($statMemory['task'] ?? 0) ?><?= empty($statMemory['task_included']) ? ' (omitted)' : ' (included)' ?></dd>
+<dt>Long-term</dt><dd><?= (int)($statMemory['long_term'] ?? 0) ?></dd>
 <dt>Request tokens</dt><dd><?= ($stats['prompt_tokens'] ?? null) === null ? 'n/a' : (int)$stats['prompt_tokens'] ?></dd>
 <dt>Answer tokens</dt><dd><?= ($stats['completion_tokens'] ?? null) === null ? 'n/a' : (int)$stats['completion_tokens'] ?></dd>
 <dt>Total tokens</dt><dd><?= ($stats['total_tokens'] ?? null) === null ? 'n/a' : (int)$stats['total_tokens'] ?></dd>
 <dt>Context messages</dt><dd><?= ($stats['context_messages'] ?? null) === null ? 'n/a' : (int)$stats['context_messages'] ?></dd>
-<?php if ($statStrategy === 'Sticky facts'): ?>
-<dt>Sticky facts</dt><dd><?= (int)($stats['facts_count'] ?? 0) ?> keys</dd>
-<?php elseif ($statStrategy === 'Summary'): ?>
-<dt>Summary</dt><dd><?= empty($stats['summary_chars']) ? 'none' : (int)$stats['summary_chars'] . ' chars' ?></dd>
-<?php endif; ?>
+<dt>Task memory</dt><dd><?= empty($stats['summary_chars']) ? 'none' : (int)$stats['summary_chars'] . ' chars' ?></dd>
 <?php if (($stats['summary_seconds'] ?? 0) > 0): ?>
 <dt>Context update</dt><dd><?= number_format((float)$stats['summary_seconds'], 2) ?> s</dd>
 <?php endif; ?>
@@ -2099,17 +2223,28 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </aside>
 </div>
 <aside id="context-panel">
-<h2>Context</h2>
+<h2>Memory</h2>
+<dl class="mem-facts">
+<dt>User</dt><dd><?= h((string)$user['username']) ?></dd>
+<dt>Long-term</dt><dd>rules · <?= estimate_tokens((string)$user['rule']) ?> tokens (est.)</dd>
+<dt>Short-term</dt><dd>last <?= (int)$windowSize ?> messages</dd>
+<dt>Current task</dt><dd><?= h((string)$activeTask['name']) ?></dd>
+<dt>Task memory</dt><dd><?= $activeTask['summary'] === '' ? 'empty' : text_length((string)$activeTask['summary']) . ' chars' ?></dd>
+<?php if (is_array($stats['memory'] ?? null)): ?>
+<?php $lastMemory = $stats['memory']; ?>
+<dt>Last request</dt><dd><?= (int)($lastMemory['total'] ?? 0) ?> tokens (est.)</dd>
+<?php endif; ?>
+</dl>
+<p class="rule-box"><strong>Long-term rule</strong><br><?= h((string)$user['rule']) ?></p>
+<details class="task-memory"<?= $activeTask['summary'] === '' ? '' : ' open' ?>>
+<summary>Current task memory (<?= $activeTask['summary'] === '' ? 'empty' : text_length((string)$activeTask['summary']) . ' chars' ?>)</summary>
+<div class="text"><?= $activeTask['summary'] === ''
+    ? '<em>Older messages are folded into this summary when they leave the short-term window.</em>'
+    : h((string)$activeTask['summary']) ?></div>
+</details>
 <form method="post" action="" class="context-form">
-<input type="hidden" name="save_context" value="1">
-<label>Strategy
-<select name="context_strategy" id="context-strategy">
-<?php foreach (CONTEXT_STRATEGIES as $id => $label): ?>
-<option value="<?= h($id) ?>"<?= $strategyInput === $id ? ' selected' : '' ?>><?= h($label) ?></option>
-<?php endforeach; ?>
-</select>
-</label>
-<label>Recent messages
+<input type="hidden" name="save_window" value="1">
+<label>Short-term window
 <input type="number" name="context_messages" min="<?= MIN_CONTEXT_MESSAGES ?>" max="<?= MAX_CONTEXT_MESSAGES ?>" step="1" value="<?= h($windowInput) ?>" required>
 </label>
 <button type="submit" class="apply">Apply</button>
@@ -2120,8 +2255,7 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php if ($contextNotice !== null): ?>
 <p class="applied" role="status"><?= h($contextNotice) ?></p>
 <?php endif; ?>
-<p class="active-context">Active: <strong><?= h(CONTEXT_STRATEGIES[$strategy]) ?></strong> · last <?= (int)$windowSize ?> messages</p>
-<p id="strategy-hint" class="hint"></p>
+<p class="active-context">Task memory is added to a prompt only when the question relates to it; user rules are added to every prompt.</p>
 </aside>
 </div>
 </div>
@@ -2191,22 +2325,6 @@ if (eng && temp) {
   eng.addEventListener('change', syncTemperature);
   syncTemperature();
 }
-var strategySelect = document.getElementById('context-strategy');
-var strategyHint = document.getElementById('strategy-hint');
-var strategyHints = {
-  summary: 'Older messages are folded into a rolling summary; the last N messages are sent verbatim.',
-  sliding: 'Only the last N messages are sent; older messages are ignored.',
-  facts: 'Older messages are reduced to a key-value facts block; the last N messages are sent verbatim.'
-};
-var syncStrategyHint = function () {
-  if (strategySelect && strategyHint) {
-    strategyHint.textContent = strategyHints[strategySelect.value] || '';
-  }
-};
-if (strategySelect) {
-  strategySelect.addEventListener('change', syncStrategyHint);
-  syncStrategyHint();
-}
 var askTextarea = document.querySelector('textarea[name=text]');
 var askForm = askTextarea ? askTextarea.form : null;
 var sendButton = askForm ? askForm.querySelector('button[type=submit]') : null;
@@ -2237,4 +2355,5 @@ if (askForm && sendButton) {
 <?php endif; ?>
 </body>
 </html>
+
 
