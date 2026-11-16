@@ -2291,16 +2291,21 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 var c = document.getElementById('chat');
 var side = document.querySelector('.side');
 var col = document.querySelector('.chat-col');
+var right = document.querySelector('.right');
 var branchBar = document.getElementById('branch-bar');
 var syncChatHeight = function () {
-  if (!c || !side || !col) { return; }
-  // Match the chat to the combined height of both stats panels, but only while
-  // the sidebar is beside the chat (on narrow screens it wraps below).
+  if (!c || !side || !col || !right) { return; }
+  // Match the chat to the full right-hand column (stats plus Memory), but only
+  // while that column sits beside the chat (on narrow screens it wraps below).
+  // This makes the chat fill the space down to the Ask form instead of stopping
+  // at the shorter stats column.
   var sideBySide = side.offsetTop === col.offsetTop;
   var extra = branchBar ? branchBar.offsetHeight + 8 : 0;
-  c.style.height = sideBySide ? Math.max(240, side.offsetHeight - extra) + 'px' : '';
+  c.style.height = sideBySide ? Math.max(382, right.offsetHeight - extra) + 'px' : '';
 };
 syncChatHeight();
+var taskMemory = document.querySelector('details.task-memory');
+if (taskMemory) { taskMemory.addEventListener('toggle', syncChatHeight); }
 if (c) { c.scrollTop = c.scrollHeight; }
 window.addEventListener('resize', function () {
   syncChatHeight();
