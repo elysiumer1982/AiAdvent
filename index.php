@@ -16,6 +16,8 @@ const REASONING_EFFORTS = ['low', 'medium', 'high'];
 const DEFAULT_CONTEXT_MESSAGES = 100;
 const MIN_CONTEXT_MESSAGES = 1;
 const MAX_CONTEXT_MESSAGES = 200;
+const MAX_CHECKPOINTS = 20;
+const MAX_BRANCHES = 12;
 const CONTEXT_STRATEGIES = [
     'summary' => 'Summary',
     'sliding' => 'Sliding window',
@@ -797,10 +799,31 @@ function single_line(string $s): string
     return trim(preg_replace('/\s+/u', ' ', $s) ?? $s);
 }
 
-// Returns the whole conversation plus older-context stores and how many messages they cover.
-function load_state(): array
+function normalize_messages($raw): array
 {
-    $defaults = [
+    $messages = [];
+    foreach ((array)$raw as $message) {
+        if (!is_array($message)) {
+            continue;
+        }
+        $role = $message['role'] ?? null;
+        $content = $message['content'] ?? null;
+        if (!is_string($role) || !is_string($content)) {
+            continue;
+        }
+        $messages[] = $message;
+    }
+    return $messages;
+}
+
+// A branch is a complete conversation line: its own transcript, older-context stores,
+// strategy, window, and stats. The store file keeps every branch until it is deleted.
+function default_branch(string $name, string $strategy = 'summary', int $window = DEFAULT_CONTEXT_MESSAGES): array
+{
+    return [
+        'name' => $name,
+        'strategy' => $strategy,
+        'window' => $window,
         'messages' => [],
         'summary' => '',
         'summarized_upto' => 0,
@@ -808,6 +831,131 @@ function load_state(): array
         'facts_upto' => 0,
         'last_stats' => null,
         'session_stats' => default_session_stats(),
+        'parent' => null,
+        'checkpoint' => null,
+        'created_at' => time(),
+    ];
+}
+
+function normalize_branch($raw, string $id): array
+{
+    $raw = is_array($raw) ? $raw : [];
+    $messages = normalize_messages($raw['messages'] ?? []);
+    $name = is_string($raw['name'] ?? null) ? trim($raw['name']) : '';
+    $branch = default_branch(
+        $name !== '' ? $name : $id,
+        resolve_context_strategy($raw['strategy'] ?? null),
+        resolve_context_window($raw['window'] ?? null)
+    );
+    $upto = is_numeric($raw['summarized_upto'] ?? null) ? (int)$raw['summarized_upto'] : 0;
+    $factsUpto = is_numeric($raw['facts_upto'] ?? null) ? (int)$raw['facts_upto'] : 0;
+    $branch['messages'] = $messages;
+    $branch['summary'] = is_string($raw['summary'] ?? null) ? $raw['summary'] : '';
+    $branch['summarized_upto'] = max(0, min($upto, count($messages)));
+    $branch['facts'] = normalize_facts($raw['facts'] ?? null);
+    $branch['facts_upto'] = max(0, min($factsUpto, count($messages)));
+    $branch['last_stats'] = is_array($raw['last_stats'] ?? null) ? $raw['last_stats'] : null;
+    $branch['session_stats'] = normalize_session_stats($raw['session_stats'] ?? null);
+    $branch['parent'] = is_string($raw['parent'] ?? null) ? $raw['parent'] : null;
+    $branch['checkpoint'] = is_string($raw['checkpoint'] ?? null) ? $raw['checkpoint'] : null;
+    $branch['created_at'] = is_numeric($raw['created_at'] ?? null) ? (int)$raw['created_at'] : time();
+    return $branch;
+}
+
+function normalize_checkpoint_snapshot($raw): array
+{
+    $raw = is_array($raw) ? $raw : [];
+    $messages = normalize_messages($raw['messages'] ?? []);
+    $upto = is_numeric($raw['summarized_upto'] ?? null) ? (int)$raw['summarized_upto'] : 0;
+    $factsUpto = is_numeric($raw['facts_upto'] ?? null) ? (int)$raw['facts_upto'] : 0;
+    return [
+        'messages' => $messages,
+        'summary' => is_string($raw['summary'] ?? null) ? $raw['summary'] : '',
+        'summarized_upto' => max(0, min($upto, count($messages))),
+        'facts' => normalize_facts($raw['facts'] ?? null),
+        'facts_upto' => max(0, min($factsUpto, count($messages))),
+        'window' => resolve_context_window($raw['window'] ?? null),
+        'strategy' => resolve_context_strategy($raw['strategy'] ?? null),
+    ];
+}
+
+function normalize_checkpoint($raw): ?array
+{
+    if (!is_array($raw)) {
+        return null;
+    }
+    $id = $raw['id'] ?? null;
+    if (!is_string($id) || $id === '') {
+        return null;
+    }
+    $snapshot = normalize_checkpoint_snapshot($raw['snapshot'] ?? []);
+    $label = is_string($raw['label'] ?? null) && trim($raw['label']) !== ''
+        ? trim($raw['label'])
+        : 'Checkpoint';
+    return [
+        'id' => $id,
+        'label' => $label,
+        'branch' => is_string($raw['branch'] ?? null) ? $raw['branch'] : 'main',
+        'at' => max(0, min(is_numeric($raw['at'] ?? null) ? (int)$raw['at'] : 0, count($snapshot['messages']))),
+        'created_at' => is_numeric($raw['created_at'] ?? null) ? (int)$raw['created_at'] : time(),
+        'snapshot' => $snapshot,
+    ];
+}
+
+function branch_name_for(array $branches): string
+{
+    $letters = range('A', 'Z');
+    $index = max(0, count($branches) - 1);
+    $suffix = $letters[$index] ?? (string)($index + 1);
+    return 'Branch ' . $suffix;
+}
+
+function new_checkpoint_id(): string
+{
+    return 'cp_' . bin2hex(random_bytes(4));
+}
+
+function new_branch_id(): string
+{
+    return 'br_' . bin2hex(random_bytes(4));
+}
+
+// Inline marker rendered at the checkpoint position. It is the control surface for
+// rewinding a line and for forking a new branch with a chosen older-context strategy.
+function checkpoint_html(array $cp, bool $actions): string
+{
+    $id = h((string)$cp['id']);
+    $title = h((string)$cp['label']);
+    $meta = (int)$cp['at'] . ' messages · ' . h(gmdate('H:i', (int)$cp['created_at'])) . ' UTC';
+    $out = '<div class="checkpoint" id="' . $id . '">'
+        . '<div class="cp-head"><span class="cp-title">◆ ' . $title . '</span>'
+        . '<span class="cp-meta">' . $meta . ($actions ? '' : ' · branch point') . '</span></div>';
+    if ($actions) {
+        $out .= '<div class="cp-actions">'
+            . '<form method="post" action="">'
+            . '<input type="hidden" name="rewind_checkpoint" value="' . $id . '">'
+            . '<button type="submit" class="cp-btn">Return here</button>'
+            . '</form>'
+            . '<form method="post" action="" class="cp-branch-form">'
+            . '<input type="hidden" name="branch_checkpoint" value="' . $id . '">'
+            . '<select name="branch_strategy" aria-label="Branch strategy">'
+            . '<option value="summary">Summary</option>'
+            . '<option value="facts">Sticky facts</option>'
+            . '</select>'
+            . '<button type="submit" class="cp-btn">Branch</button>'
+            . '</form>'
+            . '</div>';
+    }
+    return $out . '</div>';
+}
+
+// Returns every conversation line (branches), the active branch, and saved checkpoints.
+function load_state(): array
+{
+    $defaults = [
+        'branches' => ['main' => default_branch('Main')],
+        'active_branch' => 'main',
+        'checkpoints' => [],
     ];
 
     $path = storage_path();
@@ -829,36 +977,49 @@ function load_state(): array
         return $defaults;
     }
 
-    $messages = [];
-    foreach ((array)($data['messages'] ?? []) as $message) {
-        if (!is_array($message)) {
-            continue;
+    $branches = [];
+    if (isset($data['branches']) && is_array($data['branches']) && $data['branches'] !== []) {
+        foreach ($data['branches'] as $id => $rawBranch) {
+            if (!is_string($id) || $id === '') {
+                continue;
+            }
+            $branches[$id] = normalize_branch($rawBranch, $id);
         }
-        $role = $message['role'] ?? null;
-        $content = $message['content'] ?? null;
-        if (!is_string($role) || !is_string($content)) {
-            continue;
-        }
-        $messages[] = $message;
     }
 
-    $upto = $data['summarized_upto'] ?? 0;
-    if (!is_int($upto)) {
-        $upto = 0;
+    // Migration: store files written before branching keep one line at the top level.
+    if ($branches === []) {
+        $branches['main'] = normalize_branch([
+            'name' => 'Main',
+            'messages' => $data['messages'] ?? [],
+            'summary' => $data['summary'] ?? '',
+            'summarized_upto' => $data['summarized_upto'] ?? 0,
+            'facts' => $data['facts'] ?? [],
+            'facts_upto' => $data['facts_upto'] ?? 0,
+            'last_stats' => $data['last_stats'] ?? null,
+            'session_stats' => $data['session_stats'] ?? null,
+            'strategy' => $_SESSION['context_strategy'] ?? 'summary',
+            'window' => $_SESSION['context_messages'] ?? DEFAULT_CONTEXT_MESSAGES,
+        ], 'main');
     }
-    $factsUpto = $data['facts_upto'] ?? 0;
-    if (!is_int($factsUpto)) {
-        $factsUpto = 0;
+
+    $active = $data['active_branch'] ?? null;
+    if (!is_string($active) || !isset($branches[$active])) {
+        $active = (string)array_key_first($branches);
+    }
+
+    $checkpoints = [];
+    foreach ((array)($data['checkpoints'] ?? []) as $rawCheckpoint) {
+        $checkpoint = normalize_checkpoint($rawCheckpoint);
+        if ($checkpoint !== null && isset($branches[$checkpoint['branch']])) {
+            $checkpoints[] = $checkpoint;
+        }
     }
 
     return [
-        'messages' => $messages,
-        'summary' => is_string($data['summary'] ?? null) ? $data['summary'] : '',
-        'summarized_upto' => max(0, min($upto, count($messages))),
-        'facts' => normalize_facts($data['facts'] ?? null),
-        'facts_upto' => max(0, min($factsUpto, count($messages))),
-        'last_stats' => is_array($data['last_stats'] ?? null) ? $data['last_stats'] : null,
-        'session_stats' => normalize_session_stats($data['session_stats'] ?? null),
+        'branches' => $branches,
+        'active_branch' => $active,
+        'checkpoints' => $checkpoints,
     ];
 }
 
@@ -1235,12 +1396,17 @@ if ($isPost && !$loggedIn && isset($_POST['login'])) {
 }
 
 $state = load_state();
-$history = $state['messages'];
-$stats = $state['last_stats'];
-$sessionStats = $state['session_stats'];
+$activeBranchId = (string)$state['active_branch'];
+$activeBranch = $state['branches'][$activeBranchId];
+$history = $activeBranch['messages'];
+$stats = $activeBranch['last_stats'];
+$sessionStats = $activeBranch['session_stats'];
 $engineId = resolve_engine_id((string)($_SESSION['engine'] ?? ''), $cfg);
-$strategy = resolve_context_strategy($_SESSION['context_strategy'] ?? null);
-$windowSize = resolve_context_window($_SESSION['context_messages'] ?? null);
+$strategy = resolve_context_strategy($activeBranch['strategy'] ?? null);
+$windowSize = resolve_context_window($activeBranch['window'] ?? null);
+// Keep the session in sync so a fresh store and the Context panel show the active line.
+$_SESSION['context_strategy'] = $strategy;
+$_SESSION['context_messages'] = $windowSize;
 
 $prompt = '';
 $stopRaw = '';
@@ -1258,10 +1424,15 @@ if (!empty($_SESSION['context_notice'])) {
     $contextNotice = (string)$_SESSION['context_notice'];
     unset($_SESSION['context_notice']);
 }
+$branchNotice = null;
+if (!empty($_SESSION['branch_notice'])) {
+    $branchNotice = (string)$_SESSION['branch_notice'];
+    unset($_SESSION['branch_notice']);
+}
 
 if ($isPost && $loggedIn && isset($_POST['reset_stats'])) {
     try {
-        $state['session_stats'] = default_session_stats();
+        $state['branches'][$activeBranchId]['session_stats'] = default_session_stats();
         save_state($state);
         header('Location: ./', true, 303);
         exit;
@@ -1280,12 +1451,154 @@ if ($isPost && $loggedIn && isset($_POST['save_context'])) {
         $newWindow = parse_context_messages($windowRaw);
         $_SESSION['context_strategy'] = $newStrategy;
         $_SESSION['context_messages'] = $newWindow;
+        // Context settings belong to the active branch, not to the whole store.
+        $state['branches'][$activeBranchId]['strategy'] = $newStrategy;
+        $state['branches'][$activeBranchId]['window'] = $newWindow;
+        save_state($state);
         $_SESSION['context_notice'] = 'Applied: ' . CONTEXT_STRATEGIES[$newStrategy]
-            . ' · last ' . $newWindow . ' messages.';
+            . ' · last ' . $newWindow . ' messages · ' . (string)$state['branches'][$activeBranchId]['name'] . '.';
         header('Location: ./', true, 303);
         exit;
     } catch (RuntimeException $e) {
         $contextError = $e->getMessage();
+    }
+}
+
+// --------------------------------------------------------------------- checkpoints
+if ($isPost && $loggedIn && isset($_POST['create_checkpoint'])) {
+    try {
+        $line = $state['branches'][$activeBranchId];
+        if ($line['messages'] === []) {
+            throw new RuntimeException('Ask at least one question before creating a checkpoint.');
+        }
+        if (count($state['checkpoints']) >= MAX_CHECKPOINTS) {
+            throw new RuntimeException('At most ' . MAX_CHECKPOINTS . ' checkpoints are kept.');
+        }
+        $number = count($state['checkpoints']) + 1;
+        $state['checkpoints'][] = [
+            'id' => new_checkpoint_id(),
+            'label' => 'Checkpoint ' . $number,
+            'branch' => $activeBranchId,
+            'at' => count($line['messages']),
+            'created_at' => time(),
+            'snapshot' => [
+                'messages' => $line['messages'],
+                'summary' => $line['summary'],
+                'summarized_upto' => $line['summarized_upto'],
+                'facts' => $line['facts'],
+                'facts_upto' => $line['facts_upto'],
+                'window' => $line['window'],
+                'strategy' => $line['strategy'],
+            ],
+        ];
+        save_state($state);
+        $_SESSION['branch_notice'] = 'Checkpoint ' . $number . ' saved: ' . count($line['messages'])
+            . ' messages on ' . (string)$line['name'] . '.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $error = $e->getMessage();
+    }
+}
+
+if ($isPost && $loggedIn && isset($_POST['rewind_checkpoint'])) {
+    try {
+        $wanted = (string)$_POST['rewind_checkpoint'];
+        $checkpoint = null;
+        foreach ($state['checkpoints'] as $candidate) {
+            if ($candidate['id'] === $wanted) {
+                $checkpoint = $candidate;
+                break;
+            }
+        }
+        if ($checkpoint === null) {
+            throw new RuntimeException('That checkpoint no longer exists.');
+        }
+        $branchId = $checkpoint['branch'];
+        $snapshot = $checkpoint['snapshot'];
+        $line = $state['branches'][$branchId];
+        $line['messages'] = $snapshot['messages'];
+        $line['summary'] = $snapshot['summary'];
+        $line['summarized_upto'] = $snapshot['summarized_upto'];
+        $line['facts'] = $snapshot['facts'];
+        $line['facts_upto'] = $snapshot['facts_upto'];
+        $line['window'] = $snapshot['window'];
+        $line['strategy'] = $snapshot['strategy'];
+        $line['last_stats'] = null;
+        $state['branches'][$branchId] = $line;
+        $state['active_branch'] = $branchId;
+        $_SESSION['context_strategy'] = $line['strategy'];
+        $_SESSION['context_messages'] = $line['window'];
+        save_state($state);
+        $_SESSION['branch_notice'] = 'Returned to ' . (string)$checkpoint['label'] . ': '
+            . count($snapshot['messages']) . ' messages restored on ' . (string)$line['name'] . '.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $error = $e->getMessage();
+    }
+}
+
+if ($isPost && $loggedIn && isset($_POST['branch_checkpoint'])) {
+    try {
+        $wanted = (string)$_POST['branch_checkpoint'];
+        $checkpoint = null;
+        foreach ($state['checkpoints'] as $candidate) {
+            if ($candidate['id'] === $wanted) {
+                $checkpoint = $candidate;
+                break;
+            }
+        }
+        if ($checkpoint === null) {
+            throw new RuntimeException('That checkpoint no longer exists.');
+        }
+        if (count($state['branches']) >= MAX_BRANCHES) {
+            throw new RuntimeException('At most ' . MAX_BRANCHES . ' branches are kept.');
+        }
+        $branchStrategy = parse_context_strategy(trim((string)($_POST['branch_strategy'] ?? '')));
+        $snapshot = $checkpoint['snapshot'];
+        $branchId = new_branch_id();
+        $line = default_branch(branch_name_for($state['branches']), $branchStrategy, $snapshot['window']);
+        $line['messages'] = $snapshot['messages'];
+        $line['summary'] = $snapshot['summary'];
+        $line['summarized_upto'] = $snapshot['summarized_upto'];
+        $line['facts'] = $snapshot['facts'];
+        $line['facts_upto'] = $snapshot['facts_upto'];
+        $line['parent'] = $checkpoint['branch'];
+        $line['checkpoint'] = $checkpoint['id'];
+        $line['created_at'] = time();
+        $state['branches'][$branchId] = $line;
+        $state['active_branch'] = $branchId;
+        $_SESSION['context_strategy'] = $line['strategy'];
+        $_SESSION['context_messages'] = $line['window'];
+        save_state($state);
+        $_SESSION['branch_notice'] = 'Created ' . (string)$line['name'] . ' · '
+            . CONTEXT_STRATEGIES[$line['strategy']] . ' from ' . (string)$checkpoint['label']
+            . ' (' . count($snapshot['messages']) . ' messages).';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $error = $e->getMessage();
+    }
+}
+
+if ($isPost && $loggedIn && isset($_POST['switch_branch'])) {
+    try {
+        $wanted = (string)$_POST['switch_branch'];
+        if (!isset($state['branches'][$wanted])) {
+            throw new RuntimeException('That branch no longer exists.');
+        }
+        $line = $state['branches'][$wanted];
+        $state['active_branch'] = $wanted;
+        $_SESSION['context_strategy'] = $line['strategy'];
+        $_SESSION['context_messages'] = $line['window'];
+        save_state($state);
+        $_SESSION['branch_notice'] = 'Switched to ' . (string)$line['name'] . ' · '
+            . CONTEXT_STRATEGIES[$line['strategy']] . ' · ' . count($line['messages']) . ' messages.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (RuntimeException $e) {
+        $error = $e->getMessage();
     }
 }
 
@@ -1336,10 +1649,10 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             // always the newest $windowSize messages; this block only handles what is older.
             $total = count($conversation);
             $cutoff = max(0, $total - $windowSize);
-            $summary = (string)$state['summary'];
-            $summarizedUpto = (int)$state['summarized_upto'];
-            $facts = normalize_facts($state['facts'] ?? null);
-            $factsUpto = (int)$state['facts_upto'];
+            $summary = (string)$state['branches'][$activeBranchId]['summary'];
+            $summarizedUpto = (int)$state['branches'][$activeBranchId]['summarized_upto'];
+            $facts = normalize_facts($state['branches'][$activeBranchId]['facts'] ?? null);
+            $factsUpto = (int)$state['branches'][$activeBranchId]['facts_upto'];
             $summarySeconds = 0.0;
             $summaryUpdated = false;
 
@@ -1352,8 +1665,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     $summaryUpdated = true;
                     $summary = $updated;
                     $summarizedUpto = $cutoff;
-                    $state['summary'] = $summary;
-                    $state['summarized_upto'] = $summarizedUpto;
+                    $state['branches'][$activeBranchId]['summary'] = $summary;
+                    $state['branches'][$activeBranchId]['summarized_upto'] = $summarizedUpto;
                     // Persist older context even if the main request fails later.
                     try {
                         save_state($state);
@@ -1370,8 +1683,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     $summaryUpdated = true;
                     $facts = $updatedFacts;
                     $factsUpto = $cutoff;
-                    $state['facts'] = $facts;
-                    $state['facts_upto'] = $factsUpto;
+                    $state['branches'][$activeBranchId]['facts'] = $facts;
+                    $state['branches'][$activeBranchId]['facts_upto'] = $factsUpto;
                     try {
                         save_state($state);
                     } catch (RuntimeException $e) {
@@ -1430,11 +1743,11 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'tools_used' => $toolsUsed,
                 'tool_activity' => $result['tool_activity'],
             ];
-            $state['messages'] = $conversation;
+            $state['branches'][$activeBranchId]['messages'] = $conversation;
             $promptTokens = token_count($usage['prompt_tokens'] ?? null);
             $completionTokens = token_count($usage['completion_tokens'] ?? null);
             $totalTokens = token_count($usage['total_tokens'] ?? null);
-            $state['last_stats'] = [
+            $state['branches'][$activeBranchId]['last_stats'] = [
                 'engine' => ENGINES[$engineId]['label'],
                 'prompt_tokens' => $promptTokens,
                 'completion_tokens' => $completionTokens,
@@ -1448,7 +1761,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'summary_seconds' => $summarySeconds,
             ];
 
-            $sessionStats = normalize_session_stats($state['session_stats'] ?? null);
+            $sessionStats = normalize_session_stats($state['branches'][$activeBranchId]['session_stats'] ?? null);
             $now = time();
             $sessionStats['turns']++;
             foreach (['prompt_tokens' => $promptTokens, 'completion_tokens' => $completionTokens, 'total_tokens' => $totalTokens] as $key => $value) {
@@ -1466,7 +1779,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 $sessionStats['since'] = $now;
             }
             $sessionStats['updated_at'] = $now;
-            $state['session_stats'] = $sessionStats;
+            $state['branches'][$activeBranchId]['session_stats'] = $sessionStats;
             save_state($state);
 
             // Redirect so a reload does not resubmit the message; the chat itself persists.
@@ -1527,6 +1840,34 @@ a:hover{text-decoration:underline}
 .chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1780px}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
+.chat-col{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px}
+.chat-col #chat{flex:0 0 auto;width:100%;max-width:100%}
+#branch-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--bg-weak);
+  border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin:0 0 8px;font-size:13px}
+#branch-bar .bb-label{color:var(--text-weak);letter-spacing:.04em;text-transform:uppercase;font-size:12px;margin-right:2px}
+.bb-form{margin:0}
+.bb-chip{display:inline-flex;align-items:baseline;gap:8px;background:transparent;color:var(--text);
+  border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:13px;font-weight:600;cursor:pointer}
+.bb-chip:hover{background:var(--bg-hover);color:var(--text-strong)}
+.bb-chip.active{border-color:var(--accent);color:var(--accent);background:hsl(62,60%,11%)}
+.bb-chip .sub{font-weight:400;font-size:11.5px;color:var(--text-weak)}
+.bb-chip.active .sub{color:hsl(62,45%,70%)}
+.bb-new{margin:0 0 0 auto}
+.bb-new button{background:transparent;color:var(--accent);border:1px dashed hsl(62,45%,45%);
+  border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer}
+.bb-new button:hover{background:hsl(62,50%,12%)}
+.branch-notice{color:var(--accent);margin:0 0 8px;font-size:12.5px}
+.checkpoint{border:1px dashed hsl(62,45%,42%);background:hsl(62,30%,9%);border-radius:6px;
+  padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between}
+.checkpoint .cp-head{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline}
+.checkpoint .cp-title{color:var(--accent);font-weight:600}
+.checkpoint .cp-meta{color:var(--text-weak);font-size:12px}
+.checkpoint .cp-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.checkpoint form{margin:0;display:flex;gap:6px;align-items:center}
+.cp-btn{background:transparent;color:var(--accent);border:1px solid hsl(62,45%,40%);
+  border-radius:5px;padding:3px 10px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.cp-btn:hover{background:hsl(62,45%,14%)}
+.checkpoint select{font-size:12px;padding:2px 6px}
 #stats{background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 .right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
@@ -1610,12 +1951,40 @@ button:disabled,button:disabled:hover{opacity:.55;cursor:not-allowed;background:
 <?php endif; ?>
 <?php else: ?>
 <h1>Chat</h1>
+<?php
+$checkpointMarkers = [];
+$forkCheckpointId = (string)($state['branches'][$activeBranchId]['checkpoint'] ?? '');
+foreach ($state['checkpoints'] as $checkpoint) {
+    $isHere = $checkpoint['branch'] === $activeBranchId;
+    $isFork = $forkCheckpointId !== '' && $checkpoint['id'] === $forkCheckpointId;
+    if ($isHere || $isFork) {
+        $checkpointMarkers[(int)$checkpoint['at']][] = ['cp' => $checkpoint, 'actions' => $isHere];
+    }
+}
+?>
 <div class="chat-row">
+<div class="chat-col">
+<?php if ($branchNotice !== null): ?>
+<p class="branch-notice" role="status"><?= h($branchNotice) ?></p>
+<?php endif; ?>
+<div id="branch-bar">
+<span class="bb-label">Branches</span>
+<?php foreach ($state['branches'] as $branchKey => $branchLine): ?>
+<form method="post" action="" class="bb-form">
+<input type="hidden" name="switch_branch" value="<?= h((string)$branchKey) ?>">
+<button type="submit" class="bb-chip<?= $branchKey === $activeBranchId ? ' active' : '' ?>"<?= $branchKey === $activeBranchId ? ' aria-current="true"' : '' ?>><?= h((string)$branchLine['name']) ?><span class="sub">· <?= h(CONTEXT_STRATEGIES[$branchLine['strategy']]) ?> · <?= count($branchLine['messages']) ?> msgs</span></button>
+</form>
+<?php endforeach; ?>
+<form method="post" action="" class="bb-new"><button type="submit" name="create_checkpoint" value="1">◆ New checkpoint</button></form>
+</div>
 <div id="chat">
+<?php foreach ($checkpointMarkers[0] ?? [] as $marker): ?>
+<?= checkpoint_html($marker['cp'], $marker['actions']) ?>
+<?php endforeach; ?>
 <?php if ($history === []): ?>
 <p class="empty"><em>No messages yet. The conversation is stored on the server and kept across reloads.</em></p>
 <?php else: ?>
-<?php foreach ($history as $message): ?>
+<?php foreach ($history as $msgIndex => $message): ?>
 <?php if (!is_array($message)) { continue; } ?>
 <div class="msg <?= ($message['role'] ?? '') === 'user' ? 'user' : 'ai' ?>">
 <strong><?= ($message['role'] ?? '') === 'user' ? 'You' : 'AI' ?>:</strong>
@@ -1665,8 +2034,12 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <p class="empty"><em>The model returned an empty answer (a stop sequence or the max tokens limit ended it early).</em></p>
 <?php endif; ?>
 </div>
+<?php foreach ($checkpointMarkers[$msgIndex + 1] ?? [] as $marker): ?>
+<?= checkpoint_html($marker['cp'], $marker['actions']) ?>
+<?php endforeach; ?>
 <?php endforeach; ?>
 <?php endif; ?>
+</div>
 </div>
 <div class="right">
 <div class="side">
@@ -1677,6 +2050,7 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php else: ?>
 <dl>
 <dt>Engine</dt><dd><?= h((string)($stats['engine'] ?? '')) ?></dd>
+<dt>Branch</dt><dd><?= h((string)$activeBranch['name']) ?> · <?= h(CONTEXT_STRATEGIES[$strategy]) ?></dd>
 <?php $statStrategy = (string)($stats['strategy'] ?? 'Summary'); ?>
 <dt>Context</dt><dd><?= h($statStrategy) ?><?= isset($stats['window']) ? ' · ' . (int)$stats['window'] . ' msgs' : '' ?></dd>
 <dt>Request tokens</dt><dd><?= ($stats['prompt_tokens'] ?? null) === null ? 'n/a' : (int)$stats['prompt_tokens'] ?></dd>
@@ -1782,12 +2156,15 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <script>
 var c = document.getElementById('chat');
 var side = document.querySelector('.side');
+var col = document.querySelector('.chat-col');
+var branchBar = document.getElementById('branch-bar');
 var syncChatHeight = function () {
-  if (!c || !side) { return; }
+  if (!c || !side || !col) { return; }
   // Match the chat to the combined height of both stats panels, but only while
   // the sidebar is beside the chat (on narrow screens it wraps below).
-  var sideBySide = side.offsetTop === c.offsetTop;
-  c.style.height = sideBySide ? side.offsetHeight + 'px' : '';
+  var sideBySide = side.offsetTop === col.offsetTop;
+  var extra = branchBar ? branchBar.offsetHeight + 8 : 0;
+  c.style.height = sideBySide ? Math.max(240, side.offsetHeight - extra) + 'px' : '';
 };
 syncChatHeight();
 if (c) { c.scrollTop = c.scrollHeight; }
