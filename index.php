@@ -1643,6 +1643,60 @@ if ($isPost && $loggedIn && isset($_POST['new_task'])) {
     }
 }
 
+// Deletes one task. Foreign keys cascade to its messages and checkpoints; forks keep
+// working but lose their parent link. If the active task is deleted, switch to the
+// most recently updated remaining task, or create a fresh one when none are left.
+if ($isPost && $loggedIn && isset($_POST['delete_task'])) {
+    $deleteId = (int)$_POST['delete_task'];
+    try {
+        $stmt = $pdo->prepare('SELECT id, name FROM chat_tasks WHERE id = ? AND user_id = ? LIMIT 1');
+        $stmt->execute([$deleteId, (int)$user['id']]);
+        $doomed = $stmt->fetch();
+        if (!is_array($doomed)) {
+            throw new RuntimeException('That task no longer exists.');
+        }
+
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM chat_messages WHERE task_id = ?');
+        $stmt->execute([$deleteId]);
+        $deletedMessages = (int)$stmt->fetchColumn();
+
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare('UPDATE chat_tasks SET parent_task_id = NULL WHERE parent_task_id = ? AND user_id = ?')
+                ->execute([$deleteId, (int)$user['id']]);
+            $pdo->prepare(
+                'UPDATE chat_tasks SET checkpoint_id = NULL'
+                . ' WHERE checkpoint_id IN (SELECT id FROM chat_checkpoints WHERE task_id = ?)'
+                . ' AND user_id = ?'
+            )->execute([$deleteId, (int)$user['id']]);
+            $pdo->prepare('DELETE FROM chat_tasks WHERE id = ? AND user_id = ?')
+                ->execute([$deleteId, (int)$user['id']]);
+
+            if ($deleteId === $activeTaskId) {
+                $stmt = $pdo->prepare('SELECT id FROM chat_tasks WHERE user_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1');
+                $stmt->execute([(int)$user['id']]);
+                $nextId = $stmt->fetchColumn();
+                if ($nextId === false || $nextId === null) {
+                    db_create_task($pdo, (int)$user['id'], 'Task 1', DEFAULT_CONTEXT_MESSAGES);
+                } else {
+                    db_set_active_task($pdo, (int)$user['id'], (int)$nextId);
+                }
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+
+        $_SESSION['branch_notice'] = 'Deleted task "' . text_cut((string)$doomed['name'], 120) . '"'
+            . ' and ' . $deletedMessages . ' message' . ($deletedMessages === 1 ? '' : 's') . '.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (Throwable $e) {
+        $error = $e->getMessage();
+    }
+}
+
 // --------------------------------------------------------------------- checkpoints
 if ($isPost && $loggedIn && isset($_POST['create_checkpoint'])) {
     try {
@@ -1934,6 +1988,11 @@ a:hover{text-decoration:underline}
   border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin:0 0 8px;font-size:13px}
 #branch-bar .bb-label{color:var(--text-weak);letter-spacing:.04em;text-transform:uppercase;font-size:12px;margin-right:2px}
 .bb-form{margin:0}
+.bb-task{display:inline-flex;align-items:center;gap:2px}
+.bb-del-form{margin:0}
+.bb-del{background:transparent;color:var(--text-weak);border:0;border-radius:999px;width:24px;height:24px;
+  padding:0;font-size:16px;line-height:1;cursor:pointer}
+.bb-del:hover{background:hsl(0,55%,16%);color:var(--danger)}
 .bb-chip{display:inline-flex;align-items:baseline;gap:8px;background:transparent;color:var(--text);
   border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:13px;font-weight:600;cursor:pointer}
 .bb-chip:hover{background:var(--bg-hover);color:var(--text-strong)}
@@ -2079,10 +2138,16 @@ foreach ($state['checkpoints'] as $checkpoint) {
 <div id="branch-bar">
 <span class="bb-label">Tasks</span>
 <?php foreach ($state['tasks'] as $taskKey => $taskLine): ?>
+<div class="bb-task">
 <form method="post" action="" class="bb-form">
 <input type="hidden" name="switch_task" value="<?= h((string)$taskKey) ?>">
 <button type="submit" class="bb-chip<?= $taskKey === $activeTaskId ? ' active' : '' ?>"<?= $taskKey === $activeTaskId ? ' aria-current="true"' : '' ?>><?= h((string)$taskLine['name']) ?><span class="sub">· <?= count($taskLine['messages']) ?> msgs · <?= (int)$taskLine['summarized_upto'] ?> in memory</span></button>
 </form>
+<form method="post" action="" class="bb-del-form" data-task="<?= h((string)$taskLine['name']) ?>" data-messages="<?= count($taskLine['messages']) ?>">
+<input type="hidden" name="delete_task" value="<?= h((string)$taskKey) ?>">
+<button type="submit" class="bb-del" aria-label="Delete task <?= h((string)$taskLine['name']) ?>" title="Delete task">×</button>
+</form>
+</div>
 <?php endforeach; ?>
 <form method="post" action="" class="bb-new">
 <input type="text" name="task_name" maxlength="120" placeholder="New task name" aria-label="New task name">
@@ -2356,6 +2421,16 @@ if (askForm && sendButton) {
     if (sendStatus) { sendStatus.textContent = ''; }
   });
 }
+Array.prototype.forEach.call(document.querySelectorAll('.bb-del-form'), function (form) {
+  form.addEventListener('submit', function (event) {
+    var name = form.getAttribute('data-task') || 'this task';
+    var count = form.getAttribute('data-messages') || '0';
+    var label = count === '1' ? 'message' : 'messages';
+    if (!window.confirm('Delete "' + name + '" and its ' + count + ' ' + label + '? This cannot be undone.')) {
+      event.preventDefault();
+    }
+  });
+});
 </script>
 <?php endif; ?>
 </body>
