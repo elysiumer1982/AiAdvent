@@ -30,14 +30,18 @@ const DEFAULT_RULES = [
     'user2' => 'Give detailed answers. Explain the reasoning, include the relevant context and examples, cover edge cases, and end with practical next steps when they help.',
 ];
 
+const MAX_RULE_CHARS = 2000;
+
 const TOOL_SYSTEM_PROMPT = <<<'TXT'
 LOCAL TOOLS
 You can call the following local tools, and you should prefer them over guessing when they are relevant:
 - find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the current-task memory) for the answer to an earlier task or question.
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
+- update_long_term_memory: replace this user's long-term memory rule when they explicitly ask you to remember a standing preference or change how you should behave in future chats.
 
 Use a tool whenever the answer depends on the full history, the current date/time, or a random number. Call the tool instead of guessing; never invent a time, a random number, or a remembered fact that a tool can provide. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
+Only call update_long_term_memory when the user explicitly asks to remember something long-term or to change a standing preference. Pass the complete updated rule, keeping every existing instruction the user did not change. Do not put task-specific details into it.
 Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
 TXT;
 
@@ -265,6 +269,23 @@ function tool_definitions(): array
                 ],
             ],
         ],
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'update_long_term_memory',
+                'description' => 'Replace the current user\'s long-term memory rule. Use ONLY when the user explicitly asks to remember a standing preference or to change how you should behave in future chats. Pass the complete updated rule, preserving existing instructions the user did not change.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'rule' => [
+                            'type' => 'string',
+                            'description' => 'The complete new long-term rule text. Keep existing instructions unless the user changed them.',
+                        ],
+                    ],
+                    'required' => ['rule'],
+                ],
+            ],
+        ],
     ];
 }
 
@@ -479,12 +500,43 @@ function tool_random_int(array $args): array
     ];
 }
 
+function tool_update_long_term_memory(array $args, array $context): array
+{
+    $rule = isset($args['rule']) && is_string($args['rule']) ? trim($args['rule']) : '';
+    if ($rule === '') {
+        return ['error' => '"rule" must be a non-empty string.'];
+    }
+    if (text_length($rule) > MAX_RULE_CHARS) {
+        return ['error' => 'The rule is too long (max ' . MAX_RULE_CHARS . ' characters).'];
+    }
+
+    $pdo = $context['pdo'] ?? null;
+    $userId = (int)($context['user_id'] ?? 0);
+    if (!$pdo instanceof PDO || $userId <= 0) {
+        return ['error' => 'Long-term memory is unavailable in this request.'];
+    }
+
+    $stmt = $pdo->prepare('SELECT id FROM chat_users WHERE id = ? LIMIT 1');
+    $stmt->execute([$userId]);
+    if (!$stmt->fetch()) {
+        return ['error' => 'User not found.'];
+    }
+    $pdo->prepare('UPDATE chat_users SET rule = ? WHERE id = ?')->execute([$rule, $userId]);
+
+    return [
+        'ok' => true,
+        'message' => 'Long-term memory updated.',
+        'rule' => $rule,
+    ];
+}
+
 function execute_local_tool(string $name, array $args, array $context): array
 {
     return match ($name) {
         'find_task_answer' => tool_find_task_answer($args, $context),
         'get_current_time' => tool_get_current_time($args),
         'random_int' => tool_random_int($args),
+        'update_long_term_memory' => tool_update_long_term_memory($args, $context),
         default => ['error' => 'Unknown local tool: ' . $name],
     };
 }
@@ -1866,6 +1918,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'messages' => $conversation,
                 'summary' => $summary,
                 'summarized_upto' => $summarizedUpto,
+                'pdo' => $pdo,
+                'user_id' => (int)$user['id'],
             ]);
             $toolsUsed = $result['tools_used'];
             $answer = with_tool_note($result['content'], $toolsUsed);
@@ -2320,7 +2374,7 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php if ($contextNotice !== null): ?>
 <p class="applied" role="status"><?= h($contextNotice) ?></p>
 <?php endif; ?>
-<p class="active-context">Task memory is added to a prompt only when the question relates to it; user rules are added to every prompt.</p>
+<p class="active-context">Ask in chat to change the long-term rule. Task memory is added to a prompt only when the question relates to it; user rules are added to every prompt.</p>
 </aside>
 </div>
 </div>
