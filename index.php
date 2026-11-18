@@ -37,9 +37,9 @@ const MAX_RULE_CHARS = 2000;
 const TASK_STATES = ['planning', 'execution', 'validation', 'done'];
 
 const TASK_STATE_HINTS = [
-    'planning' => 'Plan the work: ask about missing details and produce a concrete plan. Do not execute it yet. End by asking the user to approve moving to execution.',
-    'execution' => 'Carry out the approved plan. Report what you did and the concrete results instead of repeating the plan.',
-    'validation' => 'Check the result against the plan, verify important details, and report whether it passes. The user approves completion.',
+    'planning' => 'Plan the work: ask about missing details and produce a concrete plan. Do not execute it yet. End by asking the user to press the Approve button for execution.',
+    'execution' => 'Carry out the approved plan. Report what you did and the concrete results instead of repeating the plan. Do not move to validation yourself.',
+    'validation' => 'Check the result against the plan, verify important details, and report whether it passes. Do not mark the task done yourself; the user presses Approve.',
     'done' => 'The task is complete. Summarize the outcome and answer follow-up questions; do not start new work.',
 ];
 
@@ -62,10 +62,30 @@ function task_state_prompt(string $state): string
     return "TASK WORKFLOW\n"
         . 'This task is in the "' . $state . '" state of a mandatory, sequential workflow: '
         . "planning -> execution -> validation -> done.\n"
-        . "States cannot be skipped, and only the user can approve moving to the next one "
-        . "(with the Task state approval button).\n"
-        . "Always work within the current state and never claim that the task advanced unless the user approved it.\n"
+        . "States cannot be skipped.\n"
+        . "The ONLY way a task advances is the user pressing the Approve button in the Task state panel. "
+        . "The app changes the state; you cannot change it.\n"
+        . "A chat message is NOT approval, even when the user explicitly asks to approve, advance, start, "
+        . "skip, validate, or finish, or says \"I approve\". Never treat a chat request as approval, never say "
+        . "or imply that the task moved to another state, and never start work that belongs to the next state.\n"
+        . "If the user asks in chat to advance, refuse briefly and tell them to press the Approve button.\n"
+        . "Always work within the current state. Never claim that the task advanced unless the state shown "
+        . "in this prompt is already the new state.\n"
         . 'Current-state rule: ' . TASK_STATE_HINTS[$state];
+}
+
+// Detects a chat request that sounds like an approval, so the system prompt can
+// remind the model that only the button advances the workflow.
+function prompt_asks_to_advance(string $prompt): bool
+{
+    $text = text_lower($prompt);
+    return (bool)preg_match(
+        '/\b(approve|approval|advance|next\s+(?:step|state|phase)|start\s+(?:the\s+)?execution'
+        . '|begin\s+(?:the\s+)?execution|move\s+(?:on|to)\b|mark\s+(?:it\s+)?(?:as\s+)?done'
+        . '|finish\s+(?:the\s+)?task|complete\s+(?:the\s+)?task|skip\s+(?:to|ahead)'
+        . '|validation\s+phase|done\s+state)\b/u',
+        $text
+    );
 }
 
 const TOOL_SYSTEM_PROMPT = <<<'TXT'
@@ -1869,6 +1889,9 @@ if ($isPost && $loggedIn && isset($_POST['branch_checkpoint'])) {
     }
 }
 
+// Chat messages never change the workflow state: only the advance_state handler above
+// can do that, and it requires the approval form. The model is told to refuse chat
+// requests that ask to advance.
 if ($isPost && $loggedIn && isset($_POST['text'])) {
     $prompt = trim((string)$_POST['text']);
     $stopRaw = trim((string)($_POST['stop'] ?? ''));
@@ -1961,8 +1984,15 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $windowStart = max(0, min($cutoff, $summarizedUpto));
             $shortTerm = array_slice($conversation, $windowStart);
 
+            $promptState = resolve_task_state($activeTask['state'] ?? null);
             $system = TOOL_SYSTEM_PROMPT . "\n\n" . $longTermBlock
-                . "\n\n" . task_state_prompt((string)($activeTask['state'] ?? 'planning'));
+                . "\n\n" . task_state_prompt($promptState);
+            if (prompt_asks_to_advance($prompt)) {
+                $system .= "\n\nWORKFLOW APPROVAL NOTE\n"
+                    . 'The user\'s latest message may be asking to change the workflow state. The task is still in the "'
+                    . $promptState . '" state. A chat message is not approval: refuse and tell the user to press the '
+                    . 'Approve button in the Task state panel. Do not act as if the state advanced.';
+            }
             if ($taskBlock !== '') {
                 $system .= "\n\n" . $taskBlock;
             }
