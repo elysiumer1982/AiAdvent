@@ -32,6 +32,42 @@ const DEFAULT_RULES = [
 
 const MAX_RULE_CHARS = 2000;
 
+// Every task moves through this workflow in order. A state is left only after the user
+// approves it, and no state may be skipped.
+const TASK_STATES = ['planning', 'execution', 'validation', 'done'];
+
+const TASK_STATE_HINTS = [
+    'planning' => 'Plan the work: ask about missing details and produce a concrete plan. Do not execute it yet. End by asking the user to approve moving to execution.',
+    'execution' => 'Carry out the approved plan. Report what you did and the concrete results instead of repeating the plan.',
+    'validation' => 'Check the result against the plan, verify important details, and report whether it passes. The user approves completion.',
+    'done' => 'The task is complete. Summarize the outcome and answer follow-up questions; do not start new work.',
+];
+
+function resolve_task_state($value): string
+{
+    $state = is_string($value) ? strtolower(trim($value)) : '';
+    return in_array($state, TASK_STATES, true) ? $state : 'planning';
+}
+
+function next_task_state(string $state): ?string
+{
+    $index = array_search(resolve_task_state($state), TASK_STATES, true);
+    return $index === false || $index >= count(TASK_STATES) - 1 ? null : TASK_STATES[$index + 1];
+}
+
+// Appended to the system prompt so the model knows which phase of the workflow it is in.
+function task_state_prompt(string $state): string
+{
+    $state = resolve_task_state($state);
+    return "TASK WORKFLOW\n"
+        . 'This task is in the "' . $state . '" state of a mandatory, sequential workflow: '
+        . "planning -> execution -> validation -> done.\n"
+        . "States cannot be skipped, and only the user can approve moving to the next one "
+        . "(with the Task state approval button).\n"
+        . "Always work within the current state and never claim that the task advanced unless the user approved it.\n"
+        . 'Current-state rule: ' . TASK_STATE_HINTS[$state];
+}
+
 const TOOL_SYSTEM_PROMPT = <<<'TXT'
 LOCAL TOOLS
 You can call the following local tools, and you should prefer them over guessing when they are relevant:
@@ -811,6 +847,7 @@ function normalize_checkpoint_snapshot($raw): array
         'summary' => is_string($raw['summary'] ?? null) ? $raw['summary'] : '',
         'summarized_upto' => max(0, min($upto, count($messages))),
         'window' => resolve_context_window($raw['window'] ?? null),
+        'state' => resolve_task_state($raw['state'] ?? null),
     ];
 }
 
@@ -884,6 +921,7 @@ function db_init(array $cfg): PDO
         . 'summary MEDIUMTEXT NOT NULL,'
         . 'summarized_upto INT UNSIGNED NOT NULL DEFAULT 0,'
         . 'window_size SMALLINT UNSIGNED NOT NULL DEFAULT 100,'
+        . 'state VARCHAR(16) NOT NULL DEFAULT \'planning\','
         . 'parent_task_id INT UNSIGNED NULL,'
         . 'checkpoint_id VARCHAR(24) NULL,'
         . 'last_stats MEDIUMTEXT NULL,'
@@ -925,6 +963,14 @@ function db_init(array $cfg): PDO
         . 'CONSTRAINT chat_checkpoints_task_fk FOREIGN KEY (task_id) REFERENCES chat_tasks(id) ON DELETE CASCADE'
         . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
     );
+
+    // Older databases predate the task workflow column; add it in place.
+    $stateColumn = $pdo->query("SHOW COLUMNS FROM chat_tasks LIKE 'state'")->fetch();
+    if (!is_array($stateColumn)) {
+        $pdo->exec(
+            "ALTER TABLE chat_tasks ADD COLUMN state VARCHAR(16) NOT NULL DEFAULT 'planning' AFTER window_size"
+        );
+    }
 
     db_seed_users($pdo, $cfg);
     return $pdo;
@@ -984,6 +1030,7 @@ function task_from_row(array $row): array
         'summary' => (string)$row['summary'],
         'summarized_upto' => (int)$row['summarized_upto'],
         'window' => resolve_context_window($row['window_size'] ?? null),
+        'state' => resolve_task_state($row['state'] ?? null),
         'parent' => $row['parent_task_id'] !== null ? (int)$row['parent_task_id'] : null,
         'checkpoint' => $row['checkpoint_id'] !== null && $row['checkpoint_id'] !== ''
             ? (string)$row['checkpoint_id']
@@ -1130,7 +1177,7 @@ function db_set_active_task(PDO $pdo, int $userId, int $taskId): void
 
 function db_update_task(PDO $pdo, int $taskId, array $fields): void
 {
-    $allowed = ['name', 'summary', 'summarized_upto', 'window_size', 'last_stats', 'session_stats', 'checkpoint_id'];
+    $allowed = ['name', 'summary', 'summarized_upto', 'window_size', 'state', 'last_stats', 'session_stats', 'checkpoint_id'];
     $sets = [];
     $values = [];
     foreach ($fields as $key => $value) {
@@ -1189,6 +1236,7 @@ function db_add_checkpoint(PDO $pdo, int $userId, int $taskId, array $task): voi
         'summary' => (string)$task['summary'],
         'summarized_upto' => (int)$task['summarized_upto'],
         'window' => (int)$task['window'],
+        'state' => resolve_task_state($task['state'] ?? null),
     ];
     $pdo->prepare(
         'INSERT INTO chat_checkpoints (id, user_id, task_id, label, at_count, snapshot, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -1227,6 +1275,7 @@ function db_rewind_checkpoint(PDO $pdo, int $userId, string $id): array
             'summary' => $snapshot['summary'],
             'summarized_upto' => $snapshot['summarized_upto'],
             'window_size' => $snapshot['window'],
+            'state' => $snapshot['state'],
             'last_stats' => null,
         ]);
         db_set_active_task($pdo, $userId, $taskId);
@@ -1259,6 +1308,7 @@ function db_branch_checkpoint(PDO $pdo, int $userId, string $id, string $name): 
         db_update_task($pdo, $taskId, [
             'summary' => $snapshot['summary'],
             'summarized_upto' => $snapshot['summarized_upto'],
+            'state' => $snapshot['state'],
         ]);
         $pdo->commit();
     } catch (Throwable $e) {
@@ -1631,6 +1681,7 @@ $reasoningRaw = '';
 $temperatureRaw = (string)($_SESSION['temperature'] ?? '');
 $error = null;
 $contextError = null;
+$stateError = null;
 $windowInput = (string)$windowSize;
 
 // One-shot confirmation shown after applying memory or task settings (PRG).
@@ -1746,6 +1797,33 @@ if ($isPost && $loggedIn && isset($_POST['delete_task'])) {
         exit;
     } catch (Throwable $e) {
         $error = $e->getMessage();
+    }
+}
+
+// Workflow approval: only the next state can be entered, and only from the state the
+// browser saw. The task was just loaded from MySQL, so stale or skipped approvals fail.
+if ($isPost && $loggedIn && isset($_POST['advance_state'])) {
+    $from = (string)($_POST['state_from'] ?? '');
+    $to = (string)($_POST['state_to'] ?? '');
+    try {
+        $currentState = resolve_task_state($activeTask['state'] ?? null);
+        $nextState = next_task_state($currentState);
+        if ($nextState === null) {
+            throw new RuntimeException('This task is already done; there is no next state.');
+        }
+        if ($from !== $currentState) {
+            throw new RuntimeException('The task state changed. Reload the page and approve again.');
+        }
+        if ($to !== $nextState) {
+            throw new RuntimeException('Workflow states cannot be skipped.');
+        }
+        db_update_task($pdo, $activeTaskId, ['state' => $nextState]);
+        $_SESSION['branch_notice'] = 'Approved: ' . (string)$activeTask['name']
+            . ' moved from ' . $currentState . ' to ' . $nextState . '.';
+        header('Location: ./', true, 303);
+        exit;
+    } catch (Throwable $e) {
+        $stateError = $e->getMessage();
     }
 }
 
@@ -1883,7 +1961,8 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $windowStart = max(0, min($cutoff, $summarizedUpto));
             $shortTerm = array_slice($conversation, $windowStart);
 
-            $system = TOOL_SYSTEM_PROMPT . "\n\n" . $longTermBlock;
+            $system = TOOL_SYSTEM_PROMPT . "\n\n" . $longTermBlock
+                . "\n\n" . task_state_prompt((string)($activeTask['state'] ?? 'planning'));
             if ($taskBlock !== '') {
                 $system .= "\n\n" . $taskBlock;
             }
@@ -2077,6 +2156,19 @@ a:hover{text-decoration:underline}
 .side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
 .side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 .side h2{margin:0 0 8px;font-size:14px}
+#task-state .state-steps{list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:0 0 8px;padding:0}
+#task-state .state-step{font-size:10.5px;line-height:1.5;padding:1px 2px;text-align:center;border-radius:999px;
+  border:1px solid var(--border);color:var(--text-weak)}
+#task-state .state-step.done{color:var(--accent);border-color:hsl(62,45%,38%);background:hsl(62,40%,9%)}
+#task-state .state-step.current{background:var(--accent);border-color:var(--accent);
+  color:var(--accent-text);font-weight:600}
+#task-state .state-current{margin:0 0 6px}
+#task-state .state-current strong{color:var(--text-strong);text-transform:capitalize}
+#task-state .state-form{margin:0}
+#task-state .state-approve{width:100%;padding:5px 10px;font-size:12px;text-transform:capitalize}
+#task-state .state-done{margin:0;color:var(--accent);font-size:12px}
+#task-state .state-hint{margin:8px 0 0;color:var(--text-weak);font-size:12px;line-height:1.45}
+#task-state .error{margin:6px 0 0;font-size:12px}
 .side dl{display:grid;grid-template-columns:1fr auto;gap:6px 10px;margin:0}
 .side dt{color:var(--text-weak)}
 .side dd{margin:0;color:var(--text-strong);text-align:right;font-variant-numeric:tabular-nums}
@@ -2286,6 +2378,34 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </div>
 <div class="right">
 <div class="side">
+<?php
+$taskState = resolve_task_state($activeTask['state'] ?? null);
+$taskStateIndex = (int)array_search($taskState, TASK_STATES, true);
+$nextState = next_task_state($taskState);
+?>
+<aside id="task-state">
+<h2>Task state</h2>
+<ol class="state-steps" aria-label="Task workflow">
+<?php foreach (TASK_STATES as $stepIndex => $step): ?>
+<li class="state-step<?= $stepIndex < $taskStateIndex ? ' done' : ($stepIndex === $taskStateIndex ? ' current' : '') ?>"<?= $stepIndex === $taskStateIndex ? ' aria-current="step"' : '' ?>><?= h($step) ?></li>
+<?php endforeach; ?>
+</ol>
+<p class="state-current">Current: <strong><?= h($taskState) ?></strong></p>
+<?php if ($nextState !== null): ?>
+<form method="post" action="" class="state-form">
+<input type="hidden" name="advance_state" value="1">
+<input type="hidden" name="state_from" value="<?= h($taskState) ?>">
+<input type="hidden" name="state_to" value="<?= h($nextState) ?>">
+<button type="submit" class="state-approve">Approve &rarr; <?= h($nextState) ?></button>
+</form>
+<?php else: ?>
+<p class="state-done">Task complete. No further approval needed.</p>
+<?php endif; ?>
+<p class="state-hint"><?= h(TASK_STATE_HINTS[$taskState]) ?></p>
+<?php if ($stateError !== null): ?>
+<p class="error" role="alert"><?= h($stateError) ?></p>
+<?php endif; ?>
+</aside>
 <aside id="stats">
 <h2>Request stats</h2>
 <?php if ($stats === null): ?>
