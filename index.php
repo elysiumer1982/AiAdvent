@@ -2156,6 +2156,9 @@ a:hover{text-decoration:underline}
 .side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
 .side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 .side h2{margin:0 0 8px;font-size:14px}
+#task-state{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
+  border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+#task-state h2{margin:0 0 8px;font-size:14px}
 #task-state .state-steps{list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:0 0 8px;padding:0}
 #task-state .state-step{font-size:10.5px;line-height:1.5;padding:1px 2px;text-align:center;border-radius:999px;
   border:1px solid var(--border);color:var(--text-weak)}
@@ -2378,34 +2381,6 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 </div>
 <div class="right">
 <div class="side">
-<?php
-$taskState = resolve_task_state($activeTask['state'] ?? null);
-$taskStateIndex = (int)array_search($taskState, TASK_STATES, true);
-$nextState = next_task_state($taskState);
-?>
-<aside id="task-state">
-<h2>Task state</h2>
-<ol class="state-steps" aria-label="Task workflow">
-<?php foreach (TASK_STATES as $stepIndex => $step): ?>
-<li class="state-step<?= $stepIndex < $taskStateIndex ? ' done' : ($stepIndex === $taskStateIndex ? ' current' : '') ?>"<?= $stepIndex === $taskStateIndex ? ' aria-current="step"' : '' ?>><?= h($step) ?></li>
-<?php endforeach; ?>
-</ol>
-<p class="state-current">Current: <strong><?= h($taskState) ?></strong></p>
-<?php if ($nextState !== null): ?>
-<form method="post" action="" class="state-form">
-<input type="hidden" name="advance_state" value="1">
-<input type="hidden" name="state_from" value="<?= h($taskState) ?>">
-<input type="hidden" name="state_to" value="<?= h($nextState) ?>">
-<button type="submit" class="state-approve">Approve &rarr; <?= h($nextState) ?></button>
-</form>
-<?php else: ?>
-<p class="state-done">Task complete. No further approval needed.</p>
-<?php endif; ?>
-<p class="state-hint"><?= h(TASK_STATE_HINTS[$taskState]) ?></p>
-<?php if ($stateError !== null): ?>
-<p class="error" role="alert"><?= h($stateError) ?></p>
-<?php endif; ?>
-</aside>
 <aside id="stats">
 <h2>Request stats</h2>
 <?php if ($stats === null): ?>
@@ -2495,6 +2470,34 @@ $nextState = next_task_state($taskState);
 <p class="applied" role="status"><?= h($contextNotice) ?></p>
 <?php endif; ?>
 <p class="active-context">Ask in chat to change the long-term rule. Task memory is added to a prompt only when the question relates to it; user rules are added to every prompt.</p>
+</aside>
+<?php
+$taskState = resolve_task_state($activeTask['state'] ?? null);
+$taskStateIndex = (int)array_search($taskState, TASK_STATES, true);
+$nextState = next_task_state($taskState);
+?>
+<aside id="task-state">
+<h2>Task state</h2>
+<ol class="state-steps" aria-label="Task workflow">
+<?php foreach (TASK_STATES as $stepIndex => $step): ?>
+<li class="state-step<?= $stepIndex < $taskStateIndex ? ' done' : ($stepIndex === $taskStateIndex ? ' current' : '') ?>"<?= $stepIndex === $taskStateIndex ? ' aria-current="step"' : '' ?>><?= h($step) ?></li>
+<?php endforeach; ?>
+</ol>
+<p class="state-current">Current: <strong><?= h($taskState) ?></strong></p>
+<?php if ($nextState !== null): ?>
+<form method="post" action="" class="state-form">
+<input type="hidden" name="advance_state" value="1">
+<input type="hidden" name="state_from" value="<?= h($taskState) ?>">
+<input type="hidden" name="state_to" value="<?= h($nextState) ?>">
+<button type="submit" class="state-approve">Approve &rarr; <?= h($nextState) ?></button>
+</form>
+<?php else: ?>
+<p class="state-done">Task complete. No further approval needed.</p>
+<?php endif; ?>
+<p class="state-hint"><?= h(TASK_STATE_HINTS[$taskState]) ?></p>
+<?php if ($stateError !== null): ?>
+<p class="error" role="alert"><?= h($stateError) ?></p>
+<?php endif; ?>
 </aside>
 </div>
 </div>
