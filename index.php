@@ -59,19 +59,29 @@ function next_task_state(string $state): ?string
 function task_state_prompt(string $state): string
 {
     $state = resolve_task_state($state);
-    return "TASK WORKFLOW\n"
+    $text = "TASK WORKFLOW\n"
         . 'This task is in the "' . $state . '" state of a mandatory, sequential workflow: '
         . "planning -> execution -> validation -> done.\n"
         . "States cannot be skipped.\n"
+        . "The state named here is authoritative and current for this request. Earlier chat messages, "
+        . "including your own earlier replies, may mention a different state; treat those mentions as "
+        . "out of date and ignore them.\n"
         . "The ONLY way a task advances is the user pressing the Approve button in the Task state panel. "
         . "The app changes the state; you cannot change it.\n"
         . "A chat message is NOT approval, even when the user explicitly asks to approve, advance, start, "
         . "skip, validate, or finish, or says \"I approve\". Never treat a chat request as approval, never say "
         . "or imply that the task moved to another state, and never start work that belongs to the next state.\n"
-        . "If the user asks in chat to advance, refuse briefly and tell them to press the Approve button.\n"
+        . "If the user asks in chat to advance while the task is in planning, refuse briefly and tell them "
+        . "to press the Approve button.\n"
         . "Always work within the current state. Never claim that the task advanced unless the state shown "
         . "in this prompt is already the new state.\n"
         . 'Current-state rule: ' . TASK_STATE_HINTS[$state];
+    if ($state === 'execution') {
+        $text .= "\nExecution has already been approved by the user. When the user says execute, start, "
+            . "continue, or proceed, carry out the approved plan now and report the concrete results. "
+            . "Do not reply that the task is still in planning.";
+    }
+    return $text;
 }
 
 // Detects a chat request that sounds like an approval, so the system prompt can
@@ -81,7 +91,8 @@ function prompt_asks_to_advance(string $prompt): bool
     $text = text_lower($prompt);
     return (bool)preg_match(
         '/\b(approve|approval|advance|next\s+(?:step|state|phase)|start\s+(?:the\s+)?execution'
-        . '|begin\s+(?:the\s+)?execution|move\s+(?:on|to)\b|mark\s+(?:it\s+)?(?:as\s+)?done'
+        . '|begin\s+(?:the\s+)?execution|execute|execution|proceed|go\s+ahead|continue'
+        . '|move\s+(?:on|to)\b|mark\s+(?:it\s+)?(?:as\s+)?done'
         . '|finish\s+(?:the\s+)?task|complete\s+(?:the\s+)?task|skip\s+(?:to|ahead)'
         . '|validation\s+phase|done\s+state)\b/u',
         $text
@@ -1988,10 +1999,21 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $system = TOOL_SYSTEM_PROMPT . "\n\n" . $longTermBlock
                 . "\n\n" . task_state_prompt($promptState);
             if (prompt_asks_to_advance($prompt)) {
-                $system .= "\n\nWORKFLOW APPROVAL NOTE\n"
-                    . 'The user\'s latest message may be asking to change the workflow state. The task is still in the "'
-                    . $promptState . '" state. A chat message is not approval: refuse and tell the user to press the '
-                    . 'Approve button in the Task state panel. Do not act as if the state advanced.';
+                $system .= "\n\nWORKFLOW PHASE NOTE\n"
+                    . 'The user\'s latest message may be asking about the workflow phase. A chat message is never '
+                    . 'approval and cannot change the state; the task is still in the "' . $promptState . '" state. ';
+                if ($promptState === 'planning') {
+                    $system .= 'Do not execute or start the next phase. Refuse briefly and tell the user to press '
+                        . 'the Approve button in the Task state panel.';
+                } elseif ($promptState === 'execution') {
+                    $system .= 'Execution is already approved, so carry out the approved plan now and report the '
+                        . 'concrete results. Do not say the task is still in planning and do not move to validation yourself.';
+                } elseif ($promptState === 'validation') {
+                    $system .= 'Validation is already approved, so verify the result against the plan now. '
+                        . 'Do not move to done yourself.';
+                } else {
+                    $system .= 'The task is complete, so summarize the outcome and answer the request.';
+                }
             }
             if ($taskBlock !== '') {
                 $system .= "\n\n" . $taskBlock;
