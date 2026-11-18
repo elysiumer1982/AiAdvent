@@ -2152,9 +2152,13 @@ a:hover{text-decoration:underline}
 .checkpoint select{font-size:12px;padding:2px 6px}
 #stats{background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
-.right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
-.side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
-.side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+.right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;flex:0 0 516px;width:516px;max-width:100%}
+.side{display:contents}
+.side aside{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
+#context-panel{order:1}
+#task-state{order:2}
+#stats{order:3}
+#session-stats{order:4}
 .side h2{margin:0 0 8px;font-size:14px}
 #task-state{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
@@ -2378,6 +2382,34 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php endforeach; ?>
 <?php endif; ?>
 </div>
+<h2>Ask</h2>
+<form method="post" action="">
+<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
+<label>AI engine
+<select name="engine">
+<?php foreach (ENGINES as $id => $engine): ?>
+<option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>" data-temperature-max="<?= supports_temperature($id) ? h(temperature_limit_label(temperature_max($id))) : '' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
+<?php endforeach; ?>
+</select>
+</label>
+<label id="temperature-label"<?= supports_temperature($engineId) ? '' : ' hidden' ?>>Temperature
+<input type="text" name="temperature" inputmode="decimal" autocomplete="off" placeholder="default (0-<?= h(temperature_limit_label(temperature_max($engineId))) ?>)" value="<?= h($temperatureRaw) ?>">
+</label>
+<label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
+<label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
+<label>Reasoning effort
+<select name="reasoning">
+<?php foreach (['' => 'Default', 'low' => 'Low', 'medium' => 'Medium', 'high' => 'High'] as $value => $label): ?>
+<option value="<?= h($value) ?>"<?= strtolower($reasoningRaw) === $value ? ' selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach; ?>
+</select>
+</label>
+<button type="submit">Send</button>
+<span id="send-status" class="status" role="status"></span>
+</form>
+<?php if ($error !== null): ?>
+<p class="error"><?= h($error) ?></p>
+<?php endif; ?>
 </div>
 <div class="right">
 <div class="side">
@@ -2501,47 +2533,16 @@ $nextState = next_task_state($taskState);
 </aside>
 </div>
 </div>
-<h2>Ask</h2>
-<form method="post" action="">
-<textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
-<label>AI engine
-<select name="engine">
-<?php foreach (ENGINES as $id => $engine): ?>
-<option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>" data-temperature-max="<?= supports_temperature($id) ? h(temperature_limit_label(temperature_max($id))) : '' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
-<?php endforeach; ?>
-</select>
-</label>
-<label id="temperature-label"<?= supports_temperature($engineId) ? '' : ' hidden' ?>>Temperature
-<input type="text" name="temperature" inputmode="decimal" autocomplete="off" placeholder="default (0-<?= h(temperature_limit_label(temperature_max($engineId))) ?>)" value="<?= h($temperatureRaw) ?>">
-</label>
-<label>Max tokens <input type="number" name="max_tokens" min="1" max="<?= MAX_TOKENS_LIMIT ?>" placeholder="default" value="<?= h($maxTokensRaw) ?>"></label>
-<label>Stop sequences (comma-separated, max <?= MAX_STOP_SEQUENCES ?>) <input name="stop" maxlength="300" value="<?= h($stopRaw) ?>"></label>
-<label>Reasoning effort
-<select name="reasoning">
-<?php foreach (['' => 'Default', 'low' => 'Low', 'medium' => 'Medium', 'high' => 'High'] as $value => $label): ?>
-<option value="<?= h($value) ?>"<?= strtolower($reasoningRaw) === $value ? ' selected' : '' ?>><?= h($label) ?></option>
-<?php endforeach; ?>
-</select>
-</label>
-<button type="submit">Send</button>
-<span id="send-status" class="status" role="status"></span>
-</form>
-<?php if ($error !== null): ?>
-<p class="error"><?= h($error) ?></p>
-<?php endif; ?>
 <script>
 var c = document.getElementById('chat');
-var side = document.querySelector('.side');
 var col = document.querySelector('.chat-col');
 var right = document.querySelector('.right');
 var branchBar = document.getElementById('branch-bar');
 var syncChatHeight = function () {
-  if (!c || !side || !col || !right) { return; }
-  // Match the chat to the full right-hand column (stats plus Memory), but only
-  // while that column sits beside the chat (on narrow screens it wraps below).
-  // This makes the chat fill the space down to the Ask form instead of stopping
-  // at the shorter stats column.
-  var sideBySide = side.offsetTop === col.offsetTop;
+  if (!c || !col || !right) { return; }
+  // Match the chat to the full right-hand column (Memory, Task state, and stats),
+  // but only while that column sits beside the chat (on narrow screens it wraps below).
+  var sideBySide = right.offsetTop === col.offsetTop;
   var extra = branchBar ? branchBar.offsetHeight + 8 : 0;
   c.style.height = sideBySide ? Math.max(382, right.offsetHeight - extra) + 'px' : '';
 };
