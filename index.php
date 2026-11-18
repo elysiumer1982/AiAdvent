@@ -2112,7 +2112,7 @@ h1{font-size:20px;color:var(--text-strong);margin:0 0 12px}
 h2{font-size:16px;color:var(--text-strong);margin:16px 0 8px}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:1780px}
+.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:2012px}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
 .chat-col{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px}
@@ -2152,13 +2152,9 @@ a:hover{text-decoration:underline}
 .checkpoint select{font-size:12px;padding:2px 6px}
 #stats{background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
-.right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;flex:0 0 516px;width:516px;max-width:100%}
-.side{display:contents}
-.side aside{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
-#context-panel{order:1}
-#task-state{order:2}
-#stats{order:3}
-#session-stats{order:4}
+.right{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;flex:0 0 782px;width:782px;max-width:100%}
+.side{flex:0 0 250px;width:250px;max-width:100%;display:flex;flex-direction:column;gap:16px}
+.side aside{background:var(--bg-weak);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
 .side h2{margin:0 0 8px;font-size:14px}
 #task-state{flex:0 0 250px;width:250px;max-width:100%;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-size:13px}
