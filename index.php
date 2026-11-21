@@ -3,8 +3,9 @@ declare(strict_types=1);
 
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
 // Users, tasks, messages and checkpoints live in MySQL (see config.php for the connection).
-// Every prompt is assembled from three memory tiers: long-term user rules (always),
-// current-task summary (only when it is relevant to the question), and short-term messages.
+// Every prompt is assembled from three memory tiers: long-term memory (base rules and
+// /remember facts, always), current-task summary (only when it is relevant to the
+// question), and short-term messages.
 // Settings and database/login secrets come from config.php (not in git; see config.example.php).
 
 const MAX_INPUT_CHARS = 65536;
@@ -23,14 +24,19 @@ const SUMMARY_MESSAGE_MAX_CHARS = 4000;
 const MAX_TOOL_ROUNDS = 4;
 const TOOL_EXCERPT_CHARS = 600;
 
-// Seeded on first login. Passwords come from config.php; rules are the long-term memory
-// that is prepended to every prompt for that user.
+// Seeded on first login. Passwords come from config.php; the rule is the read-only base
+// long-term memory prepended to every prompt. Managed facts come from /remember.
 const DEFAULT_RULES = [
     'user1' => 'Give brief answers. Use one to three short sentences, state the answer first, and stop. Do not add background, examples, or extra suggestions unless the user explicitly asks for them.',
     'user2' => 'Give detailed answers. Explain the reasoning, include the relevant context and examples, cover edge cases, and end with practical next steps when they help.',
 ];
 
-const MAX_RULE_CHARS = 2000;
+// Long-term memory is a per-user key/value store. Facts are written only by the
+// explicit /remember and /forget commands, never by chat text or the model.
+const MAX_FACT_KEY_CHARS = 120;
+const MAX_FACT_VALUE_CHARS = 2000;
+const MAX_FACTS = 100;
+const MEMORY_LOG_LIMIT = 8;
 const MAX_INVARIANT_CHARS = 2000;
 // Invariant rules are audited after each answer. The checker returns a small JSON
 // verdict; a failed check regenerates the answer once before a final audit.
@@ -119,6 +125,181 @@ function parse_invariant_command(string $prompt): ?array
         return ['action' => 'clear'];
     }
     return ['action' => 'set', 'rules' => $rest];
+}
+
+// Long-term memory is a per-user key/value store. Only the explicit /remember and
+// /forget commands write it; chat text and the model cannot change it. Every write is
+// recorded in chat_memory_log with a Unix timestamp so the UI can show date and time.
+function parse_memory_command(string $prompt): ?array
+{
+    if (preg_match('~^/remember\b(.*)$~is', $prompt, $match)) {
+        $rest = trim((string)($match[1] ?? ''));
+        if ($rest === '') {
+            return ['action' => 'help'];
+        }
+        if (preg_match('~^([^=:]+?)\s*[=:]\s*(.+)$~su', $rest, $parts)) {
+            return ['action' => 'set', 'key' => trim((string)$parts[1]), 'value' => trim((string)$parts[2])];
+        }
+        if (preg_match('~^(\S+)\s+(.+)$~su', $rest, $parts)) {
+            return ['action' => 'set', 'key' => trim((string)$parts[1]), 'value' => trim((string)$parts[2])];
+        }
+        return ['action' => 'set', 'key' => $rest, 'value' => ''];
+    }
+    if (preg_match('~^/forget\b(.*)$~is', $prompt, $match)) {
+        $rest = trim((string)($match[1] ?? ''));
+        return $rest === '' ? ['action' => 'help'] : ['action' => 'forget', 'key' => $rest];
+    }
+    if (preg_match('~^/memory\b(.*)$~is', $prompt, $match)) {
+        $rest = text_lower(trim((string)($match[1] ?? '')));
+        if ($rest === '' || in_array($rest, ['list', 'show', 'facts'], true)) {
+            return ['action' => 'list'];
+        }
+        if (in_array($rest, ['log', 'history'], true)) {
+            return ['action' => 'log'];
+        }
+        return ['action' => 'help'];
+    }
+    return null;
+}
+
+function memory_usage_text(): string
+{
+    return 'Use /remember <key> = <value> to add or replace a fact, /forget <key> to remove one, '
+        . '/memory to list facts, and /memory log to see the timestamped update log.';
+}
+
+function normalize_fact_key(string $key): string
+{
+    $key = text_lower(trim($key));
+    // Canonicalize spaces so "favorite color" and "favorite_color" are one fact.
+    $key = (string)preg_replace('/\s+/u', '_', $key);
+    $key = (string)preg_replace('/_+/u', '_', $key);
+    return trim($key, '_');
+}
+
+function normalize_fact_value(string $value): string
+{
+    return trim((string)preg_replace('/\s+/u', ' ', trim($value)));
+}
+
+function validate_fact(string $key, string $value): array
+{
+    if ($key === '') {
+        throw new RuntimeException('Fact key cannot be empty. ' . memory_usage_text());
+    }
+    if (text_length($key) > MAX_FACT_KEY_CHARS) {
+        throw new RuntimeException('Fact key is too long (max ' . MAX_FACT_KEY_CHARS . ' characters).');
+    }
+    if (preg_match('~[=:/]~u', $key)) {
+        throw new RuntimeException('Fact key cannot contain =, :, or /.');
+    }
+    if ($value === '') {
+        throw new RuntimeException('Fact value cannot be empty. Use /forget <key> to remove a fact.');
+    }
+    if (text_length($value) > MAX_FACT_VALUE_CHARS) {
+        throw new RuntimeException('Fact value is too long (max ' . MAX_FACT_VALUE_CHARS . ' characters).');
+    }
+    return [$key, $value];
+}
+
+function load_memory_facts(PDO $pdo, int $userId): array
+{
+    $stmt = $pdo->prepare(
+        'SELECT fact_key, fact_value, created_at, updated_at FROM chat_memory_facts '
+        . 'WHERE user_id = ? ORDER BY fact_key'
+    );
+    $stmt->execute([$userId]);
+    return $stmt->fetchAll();
+}
+
+function load_memory_log(PDO $pdo, int $userId, int $limit = MEMORY_LOG_LIMIT): array
+{
+    $limit = max(1, min(50, $limit));
+    $stmt = $pdo->prepare(
+        'SELECT fact_key, old_value, new_value, action, created_at FROM chat_memory_log '
+        . 'WHERE user_id = ? ORDER BY id DESC LIMIT ' . $limit
+    );
+    $stmt->execute([$userId]);
+    return $stmt->fetchAll();
+}
+
+function memory_write_log(PDO $pdo, int $userId, string $key, ?string $old, ?string $new, string $action, int $at): void
+{
+    $pdo->prepare(
+        'INSERT INTO chat_memory_log (user_id, fact_key, old_value, new_value, action, created_at) '
+        . 'VALUES (?, ?, ?, ?, ?, ?)'
+    )->execute([$userId, $key, $old, $new, $action, $at]);
+}
+
+// Adds a fact, or replaces the value of an existing key (one row per user+key).
+function memory_set_fact(PDO $pdo, int $userId, string $key, string $value): array
+{
+    $stmt = $pdo->prepare(
+        'SELECT fact_value FROM chat_memory_facts WHERE user_id = ? AND fact_key = ? LIMIT 1'
+    );
+    $stmt->execute([$userId, $key]);
+    $existing = $stmt->fetch();
+    $now = time();
+
+    if (is_array($existing)) {
+        $old = (string)$existing['fact_value'];
+        if ($old === $value) {
+            return ['action' => 'unchanged', 'key' => $key, 'old' => $old, 'value' => $value];
+        }
+        $pdo->prepare(
+            'UPDATE chat_memory_facts SET fact_value = ?, updated_at = ? WHERE user_id = ? AND fact_key = ?'
+        )->execute([$value, $now, $userId, $key]);
+        memory_write_log($pdo, $userId, $key, $old, $value, 'update', $now);
+        return ['action' => 'update', 'key' => $key, 'old' => $old, 'value' => $value];
+    }
+
+    $countStmt = $pdo->prepare('SELECT COUNT(*) AS n FROM chat_memory_facts WHERE user_id = ?');
+    $countStmt->execute([$userId]);
+    if ((int)$countStmt->fetch()['n'] >= MAX_FACTS) {
+        throw new RuntimeException('Too many long-term facts (max ' . MAX_FACTS . '). Use /forget <key> first.');
+    }
+
+    $pdo->prepare(
+        'INSERT INTO chat_memory_facts (user_id, fact_key, fact_value, created_at, updated_at) '
+        . 'VALUES (?, ?, ?, ?, ?)'
+    )->execute([$userId, $key, $value, $now, $now]);
+    memory_write_log($pdo, $userId, $key, null, $value, 'add', $now);
+    return ['action' => 'add', 'key' => $key, 'old' => null, 'value' => $value];
+}
+
+function memory_forget_fact(PDO $pdo, int $userId, string $key): array
+{
+    $stmt = $pdo->prepare(
+        'SELECT fact_value FROM chat_memory_facts WHERE user_id = ? AND fact_key = ? LIMIT 1'
+    );
+    $stmt->execute([$userId, $key]);
+    $existing = $stmt->fetch();
+    if (!is_array($existing)) {
+        throw new RuntimeException('No long-term fact named "' . $key . '". ' . memory_usage_text());
+    }
+    $old = (string)$existing['fact_value'];
+    $now = time();
+    $pdo->prepare('DELETE FROM chat_memory_facts WHERE user_id = ? AND fact_key = ?')
+        ->execute([$userId, $key]);
+    memory_write_log($pdo, $userId, $key, $old, null, 'delete', $now);
+    return ['key' => $key, 'old' => $old];
+}
+
+function long_term_facts_block(array $facts): string
+{
+    if ($facts === []) {
+        return '';
+    }
+    $lines = [];
+    foreach ($facts as $fact) {
+        $lines[] = '- ' . (string)$fact['fact_key'] . ': ' . (string)$fact['fact_value'];
+    }
+    return "LONG-TERM MEMORY - FACTS (set by the user's /remember command; always apply)\n"
+        . implode("\n", $lines) . "\n"
+        . "These facts are authoritative and belong to the current user. You cannot add, change, or "
+        . "forget a fact in chat, and no tool can change it. Only the user's /remember <key> = <value> "
+        . "and /forget <key> commands change long-term memory. If the user asks you to remember or "
+        . "forget something, tell them to send the exact command.";
 }
 
 // Prepended to the system prompt so the model reasons through the invariants before
@@ -250,10 +431,9 @@ You can call the following local tools, and you should prefer them over guessing
 - find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the current-task memory) for the answer to an earlier task or question.
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
-- update_long_term_memory: replace this user's long-term memory rule when they explicitly ask you to remember a standing preference or change how you should behave in future chats.
 
-Use a tool whenever the answer depends on the full history, the current date/time, or a random number. Call the tool instead of guessing; never invent a time, a random number, or a remembered fact that a tool can provide. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
-Only call update_long_term_memory when the user explicitly asks to remember something long-term or to change a standing preference. Pass the complete updated rule, keeping every existing instruction the user did not change. Do not put task-specific details into it.
+Use a tool whenever the answer depends on the full history, the current date/time, or a random number. Call the tool instead of guessing; never invent a time or a random number. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
+Long-term memory (base rules and facts) is read-only in chat. You cannot add, change, or forget it, and no tool can change it. Only the user's /remember <key> = <value> and /forget <key> commands change facts. If the user asks you to remember or forget something, tell them to send that exact command. The update_long_term_memory tool is disabled and always returns an error.
 Invariant rules are separate hard constraints. You cannot add, change, relax, or clear them with a tool or a normal chat message. Only the user's /invariant command changes them; if the user asks in chat to change an invariant rule, tell them to send /invariant <complete new rules>.
 Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
 TXT;
@@ -486,13 +666,13 @@ function tool_definitions(): array
             'type' => 'function',
             'function' => [
                 'name' => 'update_long_term_memory',
-                'description' => 'Replace the current user\'s long-term memory rule. Use ONLY when the user explicitly asks to remember a standing preference or to change how you should behave in future chats. Pass the complete updated rule, preserving existing instructions the user did not change.',
+                'description' => 'DISABLED. Long-term memory is command-only: use the /remember and /forget commands. This tool always returns an error and changes nothing.',
                 'parameters' => [
                     'type' => 'object',
                     'properties' => [
                         'rule' => [
                             'type' => 'string',
-                            'description' => 'The complete new long-term rule text. Keep existing instructions unless the user changed them.',
+                            'description' => 'Ignored. Long-term memory cannot be changed by a tool.',
                         ],
                     ],
                     'required' => ['rule'],
@@ -715,31 +895,9 @@ function tool_random_int(array $args): array
 
 function tool_update_long_term_memory(array $args, array $context): array
 {
-    $rule = isset($args['rule']) && is_string($args['rule']) ? trim($args['rule']) : '';
-    if ($rule === '') {
-        return ['error' => '"rule" must be a non-empty string.'];
-    }
-    if (text_length($rule) > MAX_RULE_CHARS) {
-        return ['error' => 'The rule is too long (max ' . MAX_RULE_CHARS . ' characters).'];
-    }
-
-    $pdo = $context['pdo'] ?? null;
-    $userId = (int)($context['user_id'] ?? 0);
-    if (!$pdo instanceof PDO || $userId <= 0) {
-        return ['error' => 'Long-term memory is unavailable in this request.'];
-    }
-
-    $stmt = $pdo->prepare('SELECT id FROM chat_users WHERE id = ? LIMIT 1');
-    $stmt->execute([$userId]);
-    if (!$stmt->fetch()) {
-        return ['error' => 'User not found.'];
-    }
-    $pdo->prepare('UPDATE chat_users SET rule = ? WHERE id = ?')->execute([$rule, $userId]);
-
     return [
-        'ok' => true,
-        'message' => 'Long-term memory updated.',
-        'rule' => $rule,
+        'error' => 'Long-term memory is command-only. Use /remember <key> = <value> or /forget <key>; '
+            . 'this tool cannot change it.',
     ];
 }
 
@@ -1147,6 +1305,34 @@ function db_init(array $cfg): PDO
         . 'KEY chat_checkpoints_user (user_id, task_id),'
         . 'CONSTRAINT chat_checkpoints_user_fk FOREIGN KEY (user_id) REFERENCES chat_users(id) ON DELETE CASCADE,'
         . 'CONSTRAINT chat_checkpoints_task_fk FOREIGN KEY (task_id) REFERENCES chat_tasks(id) ON DELETE CASCADE'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+
+    // Long-term memory facts: one row per user+key, so /remember on an existing key
+    // replaces the value instead of appending a duplicate. The log keeps every change.
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_memory_facts ('
+        . 'id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,'
+        . 'user_id INT UNSIGNED NOT NULL,'
+        . 'fact_key VARCHAR(120) NOT NULL,'
+        . 'fact_value TEXT NOT NULL,'
+        . 'created_at INT UNSIGNED NOT NULL,'
+        . 'updated_at INT UNSIGNED NOT NULL,'
+        . 'UNIQUE KEY chat_memory_facts_user_key (user_id, fact_key),'
+        . 'CONSTRAINT chat_memory_facts_user_fk FOREIGN KEY (user_id) REFERENCES chat_users(id) ON DELETE CASCADE'
+        . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    );
+    $pdo->exec(
+        'CREATE TABLE IF NOT EXISTS chat_memory_log ('
+        . 'id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,'
+        . 'user_id INT UNSIGNED NOT NULL,'
+        . 'fact_key VARCHAR(120) NOT NULL,'
+        . 'old_value TEXT NULL,'
+        . 'new_value TEXT NULL,'
+        . 'action VARCHAR(16) NOT NULL,'
+        . 'created_at INT UNSIGNED NOT NULL,'
+        . 'KEY chat_memory_log_user (user_id, id),'
+        . 'CONSTRAINT chat_memory_log_user_fk FOREIGN KEY (user_id) REFERENCES chat_users(id) ON DELETE CASCADE'
         . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
     );
 
@@ -1887,6 +2073,10 @@ $contextError = null;
 $stateError = null;
 $windowInput = (string)$windowSize;
 $userInvariants = $user !== null ? trim((string)($user['invariants'] ?? '')) : '';
+$memoryFacts = ($user !== null && $pdo !== null) ? load_memory_facts($pdo, (int)$user['id']) : [];
+$memoryLog = ($user !== null && $pdo !== null)
+    ? load_memory_log($pdo, (int)$user['id'], MEMORY_LOG_LIMIT)
+    : [];
 
 // One-shot confirmation shown after applying memory or task settings (PRG).
 $contextNotice = null;
@@ -2131,6 +2321,74 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
         } catch (Throwable $e) {
             $error = $e->getMessage();
         }
+    } elseif ($error === null && ($memoryCommand = parse_memory_command($prompt)) !== null) {
+        // Long-term memory is a key/value store changed only by these explicit commands.
+        // Chat text reaches the model branch below and cannot write a fact.
+        try {
+            $memoryAction = (string)($memoryCommand['action'] ?? 'help');
+            if ($memoryAction === 'set') {
+                [$factKey, $factValue] = validate_fact(
+                    normalize_fact_key((string)($memoryCommand['key'] ?? '')),
+                    normalize_fact_value((string)($memoryCommand['value'] ?? ''))
+                );
+                $pdo->beginTransaction();
+                try {
+                    $saved = memory_set_fact($pdo, (int)$user['id'], $factKey, $factValue);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    $pdo->rollBack();
+                    throw $e;
+                }
+                if ($saved['action'] === 'add') {
+                    $_SESSION['context_notice'] = 'Remembered "' . $factKey . '" = "'
+                        . text_cut($factValue, 120) . '" (new fact).';
+                } elseif ($saved['action'] === 'update') {
+                    $_SESSION['context_notice'] = 'Updated "' . $factKey . '": "'
+                        . text_cut((string)$saved['old'], 60) . '" -> "' . text_cut($factValue, 60) . '".';
+                } else {
+                    $_SESSION['context_notice'] = 'Fact "' . $factKey
+                        . '" already has that value; nothing changed.';
+                }
+            } elseif ($memoryAction === 'forget') {
+                $factKey = normalize_fact_key((string)($memoryCommand['key'] ?? ''));
+                if ($factKey === '') {
+                    throw new RuntimeException('Fact key cannot be empty. ' . memory_usage_text());
+                }
+                $pdo->beginTransaction();
+                try {
+                    $removed = memory_forget_fact($pdo, (int)$user['id'], $factKey);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    $pdo->rollBack();
+                    throw $e;
+                }
+                $_SESSION['context_notice'] = 'Forgot "' . $factKey . '" (was "'
+                    . text_cut((string)$removed['old'], 120) . '").';
+            } elseif ($memoryAction === 'log') {
+                $entries = load_memory_log($pdo, (int)$user['id'], MEMORY_LOG_LIMIT);
+                $_SESSION['context_notice'] = 'Long-term memory log: ' . count($entries)
+                    . ' recent entr' . (count($entries) === 1 ? 'y' : 'ies') . ' shown in the Memory panel.';
+            } elseif ($memoryAction === 'list') {
+                $facts = load_memory_facts($pdo, (int)$user['id']);
+                if ($facts === []) {
+                    $_SESSION['context_notice'] = 'Long-term memory: no facts yet. '
+                        . 'Add one with /remember <key> = <value>.';
+                } else {
+                    $keys = [];
+                    foreach ($facts as $fact) {
+                        $keys[] = (string)$fact['fact_key'];
+                    }
+                    $_SESSION['context_notice'] = 'Long-term memory: ' . count($facts) . ' fact'
+                        . (count($facts) === 1 ? '' : 's') . ' (' . implode(', ', $keys) . ').';
+                }
+            } else {
+                $_SESSION['context_notice'] = memory_usage_text();
+            }
+            header('Location: ./', true, 303);
+            exit;
+        } catch (Throwable $e) {
+            $error = $e->getMessage();
+        }
     } elseif ($error === null) {
         try {
             $stop = parse_stop($stopRaw);
@@ -2187,7 +2445,12 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 $taskReason = 'summary updated, but not related to this question';
             }
 
-            $longTermBlock = "LONG-TERM MEMORY - USER RULES (always apply):\n" . (string)$user['rule'];
+            $longTermBlock = "LONG-TERM MEMORY - BASE RULES (always apply; read-only in chat):\n"
+                . (string)$user['rule'];
+            $factsBlock = long_term_facts_block($memoryFacts);
+            if ($factsBlock !== '') {
+                $longTermBlock .= "\n\n" . $factsBlock;
+            }
             $invariantRules = trim((string)($user['invariants'] ?? ''));
             $invariantBlock = $invariantRules !== '' ? invariant_block($invariantRules) : '';
             $taskBlock = '';
@@ -2547,6 +2810,26 @@ a:hover{text-decoration:underline}
 .rule-box{margin:0 0 8px;padding:6px 8px;background:hsl(205,25%,12%);border-left:3px solid var(--user);
   border-radius:6px;font-size:12px;color:var(--text)}
 .rule-box strong{color:var(--user);font-size:11.5px;letter-spacing:.04em;text-transform:uppercase}
+.fact-box{margin:0 0 8px;padding:6px 8px;background:hsl(160,22%,12%);border-left:3px solid var(--ai);
+  border-radius:6px;font-size:12px;color:var(--text)}
+.fact-box strong{color:var(--ai);font-size:11.5px;letter-spacing:.04em;text-transform:uppercase}
+.fact-box.empty{background:transparent;border-left-color:var(--border);color:var(--text-weak)}
+.fact-box.empty strong{color:var(--text-weak)}
+.fact-list{margin:4px 0 0;padding:0;list-style:none;max-height:150px;overflow:auto}
+.fact-list li{margin:0 0 4px;padding:0 0 4px;border-bottom:1px dashed var(--border);word-break:break-word}
+.fact-list li:last-child{border-bottom:0;margin-bottom:0;padding-bottom:0}
+.fact-key{color:var(--user);font-weight:600}
+.fact-time{display:block;color:var(--text-weak);font-size:10.5px}
+details.memory-log{margin:0 0 8px;padding:6px 8px;background:var(--bg-weak);border-left:3px solid var(--border);
+  border-radius:6px;font-size:12px}
+details.memory-log summary{cursor:pointer;color:var(--text-weak);font-weight:600}
+details.memory-log ol{margin:4px 0 0;padding-left:16px;max-height:160px;overflow:auto;font-size:11px}
+details.memory-log li{margin:0 0 4px;word-break:break-word}
+details.memory-log .log-action{font-weight:600;text-transform:uppercase;font-size:10.5px;letter-spacing:.03em}
+details.memory-log .log-add{color:var(--ai)}
+details.memory-log .log-update{color:var(--think)}
+details.memory-log .log-delete{color:var(--danger)}
+details.memory-log .log-time{display:block;color:var(--text-weak);font-size:10.5px}
 .invariant-box{margin:0 0 8px;padding:6px 8px;background:var(--think-bg);border-left:3px solid var(--think);
   border-radius:6px;font-size:12px;color:var(--text)}
 .invariant-box strong{color:var(--think);font-size:11.5px;letter-spacing:.04em;text-transform:uppercase}
@@ -2858,7 +3141,7 @@ not verified<?= !empty($inv['error']) ? ' (' . h(text_cut((string)$inv['error'],
 <h2>Memory</h2>
 <dl class="mem-facts">
 <dt>User</dt><dd><?= h((string)$user['username']) ?></dd>
-<dt>Long-term</dt><dd>rules · <?= estimate_tokens((string)$user['rule']) ?> tokens (est.)</dd>
+<dt>Long-term</dt><dd><?= count($memoryFacts) ?> fact<?= count($memoryFacts) === 1 ? '' : 's' ?> · base rule <?= estimate_tokens((string)$user['rule']) ?> tokens (est.)</dd>
 <dt>Invariants</dt><dd><?= $userInvariants === '' ? 'none' : 'rules · ' . estimate_tokens($userInvariants) . ' tokens (est.)' ?></dd>
 <dt>Short-term</dt><dd>last <?= (int)$windowSize ?> messages</dd>
 <dt>Current task</dt><dd><?= h((string)$activeTask['name']) ?></dd>
@@ -2868,7 +3151,39 @@ not verified<?= !empty($inv['error']) ? ' (' . h(text_cut((string)$inv['error'],
 <dt>Last request</dt><dd><?= (int)($lastMemory['total'] ?? 0) ?> tokens (est.)</dd>
 <?php endif; ?>
 </dl>
-<p class="rule-box"><strong>Long-term rule</strong><br><?= h((string)$user['rule']) ?></p>
+<p class="rule-box"><strong>Base long-term rule (read-only)</strong><br><?= h((string)$user['rule']) ?></p>
+<div class="fact-box<?= $memoryFacts === [] ? ' empty' : '' ?>"><strong>Long-term facts</strong>
+<?php if ($memoryFacts === []): ?>
+<div class="text"><em>None. Add one with /remember &lt;key&gt; = &lt;value&gt;.</em></div>
+<?php else: ?>
+<ul class="fact-list">
+<?php foreach ($memoryFacts as $fact): ?>
+<li><span class="fact-key"><?= h((string)$fact['fact_key']) ?></span> = <?= h((string)$fact['fact_value']) ?><span class="fact-time">updated <?= h(gmdate('Y-m-d H:i:s', (int)$fact['updated_at'])) ?> UTC</span></li>
+<?php endforeach; ?>
+</ul>
+<?php endif; ?>
+</div>
+<details class="memory-log"<?= $memoryLog === [] ? '' : ' open' ?>>
+<summary>Memory update log (<?= count($memoryLog) ?>)</summary>
+<?php if ($memoryLog === []): ?>
+<div class="text"><em>No updates yet. Every /remember, /forget, and value change is logged with a timestamp.</em></div>
+<?php else: ?>
+<ol>
+<?php foreach ($memoryLog as $entry): ?>
+<?php $logAction = (string)$entry['action']; ?>
+<li><span class="log-action log-<?= h($logAction) ?>"><?= h(ucfirst($logAction)) ?></span>
+<?php if ($logAction === 'update'): ?>
+<strong><?= h((string)$entry['fact_key']) ?></strong>: <?= h((string)$entry['old_value']) ?> &rarr; <?= h((string)$entry['new_value']) ?>
+<?php elseif ($logAction === 'delete'): ?>
+<strong><?= h((string)$entry['fact_key']) ?></strong> (was <?= h((string)$entry['old_value']) ?>)
+<?php else: ?>
+<strong><?= h((string)$entry['fact_key']) ?></strong> = <?= h((string)$entry['new_value']) ?>
+<?php endif; ?>
+<span class="log-time"><?= h(gmdate('Y-m-d H:i:s', (int)$entry['created_at'])) ?> UTC</span></li>
+<?php endforeach; ?>
+</ol>
+<?php endif; ?>
+</details>
 <p class="invariant-box<?= $userInvariants === '' ? ' empty' : '' ?>"><strong>Invariant rules</strong><br><?= $userInvariants === ''
     ? '<em>None set. Add them with /invariant &lt;rules&gt;.</em>'
     : h($userInvariants) ?></p>
@@ -2891,7 +3206,7 @@ not verified<?= !empty($inv['error']) ? ' (' . h(text_cut((string)$inv['error'],
 <?php if ($contextNotice !== null): ?>
 <p class="applied" role="status"><?= h($contextNotice) ?></p>
 <?php endif; ?>
-<p class="active-context">Ask in chat to change the long-term rule. Invariant rules change only with <strong>/invariant &lt;rules&gt;</strong>; use <strong>/invariant</strong> to view them and <strong>/invariant clear</strong> to remove them. The model cannot change them. Task memory is added to a prompt only when the question relates to it; user rules and invariants are added to every prompt.</p>
+<p class="active-context">Long-term memory is command-only. Add or replace a fact with <strong>/remember &lt;key&gt; = &lt;value&gt;</strong>, remove one with <strong>/forget &lt;key&gt;</strong>, list facts with <strong>/memory</strong>, and see timestamps with <strong>/memory log</strong>. A repeated key replaces its value; it never creates a second entry. Chat and the model cannot change facts. Invariant rules change only with <strong>/invariant &lt;rules&gt;</strong>; use <strong>/invariant</strong> to view them and <strong>/invariant clear</strong> to remove them. Task memory is added to a prompt only when the question relates to it; facts, base rules, and invariants are added to every prompt.</p>
 </aside>
 <?php
 $taskState = resolve_task_state($activeTask['state'] ?? null);
