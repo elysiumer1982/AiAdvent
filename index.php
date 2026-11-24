@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/mcp.php';
+
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
 // Users, tasks, messages and checkpoints live in MySQL (see config.php for the connection).
 // Every prompt is assembled from three memory tiers: long-term memory (base rules and
@@ -432,7 +434,9 @@ You can call the following local tools, and you should prefer them over guessing
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
 
-Use a tool whenever the answer depends on the full history, the current date/time, or a random number. Call the tool instead of guessing; never invent a time or a random number. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
+Remote MCP tools may also be available in this request; their names start with mcp_<server>_<tool>. Use them for live weather, GitHub work, and tldraw canvas diagrams, and prefer them over guessing. MCP tools can change external state or cost money: never sign up, top up, pay, delete, publish, or post unless the user explicitly asked for that exact action, and confirm first when the request is ambiguous.
+
+Use a tool whenever the answer depends on the full history, the current date/time, a random number, live weather, GitHub data, or a tldraw canvas change. Call the tool instead of guessing; never invent a time or a random number. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
 Long-term memory (base rules and facts) is read-only in chat. You cannot add, change, or forget it, and no tool can change it. Only the user's /remember <key> = <value> and /forget <key> commands change facts. If the user asks you to remember or forget something, tell them to send that exact command. The update_long_term_memory tool is disabled and always returns an error.
 Invariant rules are separate hard constraints. You cannot add, change, relax, or clear them with a tool or a normal chat message. Only the user's /invariant command changes them; if the user asks in chat to change an invariant rule, tell them to send /invariant <complete new rules>.
 Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
@@ -928,134 +932,182 @@ function answer_claims_tool(string $answer, string $tool): bool
     return (bool)preg_match('/\b' . $name . '\b\s+(?:tool\s+)?(?:returned|gave|produced|said)\b/u', $lower);
 }
 
-// Runs the tool loop: each tool call is executed locally and its result is fed back
-// to the model until it produces a final answer or MAX_TOOL_ROUNDS is reached.
+// Runs the tool loop: local tools and tools from remote MCP servers are executed
+// and their results are fed back to the model until it produces a final answer or
+// MAX_TOOL_ROUNDS is reached. MCP sessions are opened for this turn and closed in
+// finally, so no MCP session or HTTP connection survives the request.
 function ask_with_tools(array $messages, array $cfg, array $engine, array $opts, array $context): array
 {
-    $toolOpts = $opts;
-    $toolOpts['tools'] = tool_definitions();
-    $toolNames = [];
-    foreach ($toolOpts['tools'] as $definition) {
-        $toolNames[] = (string)($definition['function']['name'] ?? '');
-    }
+    $mcpSessions = [];
+    $mcpMap = [];
+    $mcpErrors = [];
 
-    $conversation = $messages;
-    $toolsUsed = [];
-    $toolActivity = [];
-    $usage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
-    $reasoningTokens = 0;
-    $reasoning = '';
-    $answer = '';
-    $started = microtime(true);
-    // GLM sometimes writes "I used the random_int tool: 4" without calling it. When that
-    // happens, force the claimed tool once so the answer carries a real result.
-    $claimedRetry = false;
-    $forcedTool = '';
-
-    for ($round = 0; $round < MAX_TOOL_ROUNDS; $round++) {
-        $roundOpts = $toolOpts;
-        if ($forcedTool !== '') {
-            $roundOpts['tool_choice'] = [
-                'type' => 'function',
-                'function' => ['name' => $forcedTool],
-            ];
-        }
-        $result = ask_ai($conversation, $cfg, $engine, $roundOpts);
-        foreach (['prompt_tokens', 'completion_tokens', 'total_tokens'] as $key) {
-            $usage[$key] += (int)($result['usage'][$key] ?? 0);
-        }
-        $reasoningTokens += (int)($result['usage']['completion_tokens_details']['reasoning_tokens'] ?? 0);
-        if ($result['reasoning'] !== '') {
-            $reasoning = $result['reasoning'];
-        }
-
-        $toolCalls = $result['tool_calls'];
-        if ($toolCalls === []) {
-            if (!$claimedRetry && $toolsUsed === []) {
-                foreach ($toolNames as $name) {
-                    if ($name !== '' && answer_claims_tool($result['content'], $name)) {
-                        $claimedRetry = true;
-                        $forcedTool = $name;
-                        break;
-                    }
-                }
-                if ($forcedTool !== '') {
-                    // Do not replay the fabricated draft: it makes the model answer as if
-                    // replying to a correction. The nudge is also what makes MiMo (which
-                    // ignores tool_choice) actually call the tool.
-                    $conversation[] = [
-                        'role' => 'system',
-                        'content' => 'A draft answer claimed to use the ' . $forcedTool
-                            . ' tool without calling it. Ignore that draft. Call ' . $forcedTool
-                            . ' with the requested parameters now and answer using the actual result.',
-                    ];
-                    continue;
-                }
-            }
-            $answer = $result['content'];
-            break;
-        }
-
-        $conversation[] = [
-            'role' => 'assistant',
-            'content' => $result['content'],
-            'tool_calls' => $toolCalls,
-        ];
-
-        foreach ($toolCalls as $call) {
-            if (!is_array($call)) {
-                continue;
-            }
-            $name = (string)($call['function']['name'] ?? '');
-            $arguments = $call['function']['arguments'] ?? '{}';
-            $args = json_decode((string)$arguments, true);
-            if (!is_array($args)) {
-                $args = [];
-            }
-
+    try {
+        // Connect once per turn, list tools, then reuse the session for every call
+        // the model makes in this turn. A failing server is skipped, never fatal.
+        foreach (mcp_config($cfg) as $serverName => $server) {
             try {
-                $toolResult = execute_local_tool($name, $args, $context);
+                $mcpSessions[$serverName] = mcp_open_session($server);
             } catch (Throwable $e) {
-                $toolResult = ['error' => 'Tool failed: ' . $e->getMessage()];
+                $mcpErrors[$serverName] = $e->getMessage();
+                error_log('MCP ' . $serverName . ' unavailable: ' . $e->getMessage());
             }
-            if ($name !== '') {
-                $toolsUsed[] = $name;
-                $toolActivity[] = [
-                    'name' => $name,
-                    'arguments' => $args,
-                    'ok' => !isset($toolResult['error']),
+        }
+
+        $toolOpts = $opts;
+        $toolOpts['tools'] = array_merge(tool_definitions(), mcp_tool_definitions($mcpSessions, $mcpMap));
+        $toolNames = [];
+        foreach ($toolOpts['tools'] as $definition) {
+            $toolNames[] = (string)($definition['function']['name'] ?? '');
+        }
+
+        $mcpPrompt = mcp_prompt($mcpSessions);
+        if ($mcpPrompt !== '') {
+            foreach ($messages as $index => $message) {
+                if (($message['role'] ?? '') === 'system') {
+                    $messages[$index]['content'] = (string)($message['content'] ?? '')
+                        . "\n\n" . $mcpPrompt;
+                    break;
+                }
+            }
+        }
+
+        $conversation = $messages;
+        $toolsUsed = [];
+        $toolActivity = [];
+        $usage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
+        $reasoningTokens = 0;
+        $reasoning = '';
+        $answer = '';
+        $started = microtime(true);
+        // GLM sometimes writes "I used the random_int tool: 4" without calling it. When that
+        // happens, force the claimed tool once so the answer carries a real result.
+        $claimedRetry = false;
+        $forcedTool = '';
+
+        for ($round = 0; $round < MAX_TOOL_ROUNDS; $round++) {
+            $roundOpts = $toolOpts;
+            if ($forcedTool !== '') {
+                $roundOpts['tool_choice'] = [
+                    'type' => 'function',
+                    'function' => ['name' => $forcedTool],
                 ];
             }
+            $result = ask_ai($conversation, $cfg, $engine, $roundOpts);
+            foreach (['prompt_tokens', 'completion_tokens', 'total_tokens'] as $key) {
+                $usage[$key] += (int)($result['usage'][$key] ?? 0);
+            }
+            $reasoningTokens += (int)($result['usage']['completion_tokens_details']['reasoning_tokens'] ?? 0);
+            if ($result['reasoning'] !== '') {
+                $reasoning = $result['reasoning'];
+            }
 
-            $encoded = json_encode($toolResult, JSON_UNESCAPED_UNICODE);
-            if (!is_string($encoded)) {
-                $encoded = '{"error":"Cannot encode the tool result."}';
+            $toolCalls = $result['tool_calls'];
+            if ($toolCalls === []) {
+                if (!$claimedRetry && $toolsUsed === []) {
+                    foreach ($toolNames as $name) {
+                        if ($name !== '' && answer_claims_tool($result['content'], $name)) {
+                            $claimedRetry = true;
+                            $forcedTool = $name;
+                            break;
+                        }
+                    }
+                    if ($forcedTool !== '') {
+                        // Do not replay the fabricated draft: it makes the model answer as if
+                        // replying to a correction. The nudge is also what makes MiMo (which
+                        // ignores tool_choice) actually call the tool.
+                        $conversation[] = [
+                            'role' => 'system',
+                            'content' => 'A draft answer claimed to use the ' . $forcedTool
+                                . ' tool without calling it. Ignore that draft. Call ' . $forcedTool
+                                . ' with the requested parameters now and answer using the actual result.',
+                        ];
+                        continue;
+                    }
+                }
+                $answer = $result['content'];
+                break;
             }
 
             $conversation[] = [
-                'role' => 'tool',
-                'tool_call_id' => (string)($call['id'] ?? ''),
-                'name' => $name,
-                'content' => $encoded,
+                'role' => 'assistant',
+                'content' => $result['content'],
+                'tool_calls' => $toolCalls,
             ];
+
+            foreach ($toolCalls as $call) {
+                if (!is_array($call)) {
+                    continue;
+                }
+                $name = (string)($call['function']['name'] ?? '');
+                $arguments = $call['function']['arguments'] ?? '{}';
+                $args = json_decode((string)$arguments, true);
+                if (!is_array($args)) {
+                    $args = [];
+                }
+
+                try {
+                    if (isset($mcpMap[$name])) {
+                        $mcpEntry = $mcpMap[$name];
+                        $mcpServerName = (string)$mcpEntry['server'];
+                        $toolResult = mcp_call_tool(
+                            $mcpSessions[$mcpServerName],
+                            (string)$mcpEntry['tool'],
+                            $args
+                        );
+                    } else {
+                        $toolResult = execute_local_tool($name, $args, $context);
+                    }
+                } catch (Throwable $e) {
+                    $toolResult = ['error' => 'Tool failed: ' . $e->getMessage()];
+                }
+                if ($name !== '') {
+                    $toolsUsed[] = $name;
+                    $toolActivity[] = [
+                        'name' => $name,
+                        'arguments' => $args,
+                        'ok' => !isset($toolResult['error']),
+                    ];
+                }
+
+                $encoded = json_encode($toolResult, JSON_UNESCAPED_UNICODE);
+                if (!is_string($encoded)) {
+                    $encoded = '{"error":"Cannot encode the tool result."}';
+                }
+
+                $conversation[] = [
+                    'role' => 'tool',
+                    'tool_call_id' => (string)($call['id'] ?? ''),
+                    'name' => $name,
+                    'content' => $encoded,
+                ];
+            }
+            $forcedTool = '';
         }
-        $forcedTool = '';
+
+        if ($answer === '') {
+            $answer = 'The model did not return a final answer after the tool calls.';
+        }
+
+        $usage['completion_tokens_details'] = ['reasoning_tokens' => $reasoningTokens];
+
+        return [
+            'content' => $answer,
+            'reasoning' => $reasoning,
+            'usage' => $usage,
+            'duration' => microtime(true) - $started,
+            'tools_used' => array_values(array_unique($toolsUsed)),
+            'tool_activity' => $toolActivity,
+            'mcp_errors' => $mcpErrors,
+        ];
+    } finally {
+        // Close every MCP session opened for this request. Servers without a session
+        // id have nothing to delete; all HTTP sockets are already closed.
+        foreach ($mcpSessions as &$mcpSession) {
+            mcp_close_session($mcpSession);
+        }
+        unset($mcpSession);
     }
-
-    if ($answer === '') {
-        $answer = 'The model did not return a final answer after the local tool calls.';
-    }
-
-    $usage['completion_tokens_details'] = ['reasoning_tokens' => $reasoningTokens];
-
-    return [
-        'content' => $answer,
-        'reasoning' => $reasoning,
-        'usage' => $usage,
-        'duration' => microtime(true) - $started,
-        'tools_used' => array_values(array_unique($toolsUsed)),
-        'tool_activity' => $toolActivity,
-    ];
 }
 
 // Guarantees that a tool use is visible in the answer even if the model forgets to mention it.
@@ -1076,8 +1128,25 @@ function with_tool_note(string $answer, array $tools): string
         return $answer;
     }
 
-    $label = count($missing) === 1 ? 'Local tool used' : 'Local tools used';
-    return rtrim($answer) . "\n\n" . $label . ': ' . implode(', ', $missing) . '.';
+    $local = [];
+    $remote = [];
+    foreach ($missing as $tool) {
+        if (str_starts_with($tool, 'mcp_')) {
+            $remote[] = $tool;
+        } else {
+            $local[] = $tool;
+        }
+    }
+    $notes = [];
+    if ($local !== []) {
+        $notes[] = (count($local) === 1 ? 'Local tool used' : 'Local tools used')
+            . ': ' . implode(', ', $local) . '.';
+    }
+    if ($remote !== []) {
+        $notes[] = (count($remote) === 1 ? 'MCP tool used' : 'MCP tools used')
+            . ': ' . implode(', ', $remote) . '.';
+    }
+    return rtrim($answer) . "\n\n" . implode("\n", $notes);
 }
 
 function default_session_stats(): array
