@@ -1,0 +1,15 @@
+# Send every mock URL to the front controller. REQUEST_URI keeps the path, and
+# wiremock.php strips this directory before matching stubs.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ index.php [L]
+</IfModule>
+
+DirectoryIndex index.php
+
+# Never serve the JSON store, the lock file, or temporary files.
+<FilesMatch "\.(json|lock|tmp)$">
+    Require all denied
+</FilesMatch>

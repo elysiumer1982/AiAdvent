@@ -2,3 +2,8 @@
 ftp.env
 config.php
 *.mp4
+
+# Mock server runtime state
+mock/data/*.json
+mock/data/*.lock
+mock/data/*.tmp

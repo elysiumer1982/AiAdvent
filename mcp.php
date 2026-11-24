@@ -427,7 +427,9 @@ function mcp_prompt(array $sessions): string
     }
     return "MCP TOOLS\n"
         . 'Remote MCP servers are connected for this request only and are closed when the request ends. '
-        . 'Use their tools for live weather, GitHub work, and tldraw canvas diagrams; prefer them over guessing. '
+        . 'Use their tools for live weather, GitHub work, tldraw canvas diagrams, and WireMock mock stubs; '
+        . 'prefer them over guessing. Mock stubs are public: never imitate a login or credential page and '
+        . 'never put real secrets in a stub. '
         . 'MCP tool names start with mcp_<server>_<tool>.' . "\n"
         . implode("\n", $lines);
 }

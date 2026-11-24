@@ -1,0 +1,2 @@
+# Mock state is server-side only: never expose mappings or the request journal.
+Require all denied

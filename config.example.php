@@ -48,6 +48,28 @@ return [
             'url' => 'https://tldraw-mcp-app.tldraw.workers.dev/mcp',
             'enabled' => true,
         ],
+        // Self-hosted mock server: a WireMock-compatible subset implemented in
+        // PHP because this host cannot run the Java WireMock process. Stubs are
+        // served from <app>/mock; the admin API and this MCP endpoint share the
+        // token. Generate a long random value, for example with bin2hex(random_bytes(16)).
+        'wiremock' => [
+            'label' => 'WireMock (self-hosted mock)',
+            'url' => 'https://YOUR_HOST/YOUR_APP/wiremock-mcp.php',
+            'enabled' => false,
+            'token' => 'CHANGE_ME_MOCK_TOKEN',
+            'tools' => [
+                'get_mock_info',
+                'list_mappings',
+                'get_mapping',
+                'create_mapping',
+                'update_mapping',
+                'delete_mapping',
+                'reset_mappings',
+                'list_requests',
+                'reset_requests',
+                'match_request',
+            ],
+        ],
     ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [
