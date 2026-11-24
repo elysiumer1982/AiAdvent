@@ -1001,8 +1001,8 @@ function wm_mcp_tool_definitions(): array
         'properties' => [
             'status' => ['type' => 'integer', 'description' => 'Response status, default 200.'],
             'response_headers' => ['type' => 'object', 'description' => 'Response headers, for example {"Content-Type":"application/json"}.'],
-            'body' => ['type' => 'string', 'description' => 'Response body as text.'],
-            'json' => ['description' => 'Response body as JSON; encoded and sent with Content-Type application/json.'],
+            'body' => ['type' => 'string', 'description' => 'Response body as plain text. For JSON, use the json field instead.'],
+            'json' => ['description' => 'Response body as JSON; encoded and sent with Content-Type application/json. Prefer this over body for JSON.'],
             'delay_ms' => ['type' => 'integer', 'description' => 'Fixed response delay in milliseconds, 0 to 5000.'],
         ],
     ];
@@ -1039,7 +1039,7 @@ function wm_mcp_tool_definitions(): array
         ],
         [
             'name' => 'create_mapping',
-            'description' => 'Create a stub: when a request matches the given method, path, query, headers, or body, the mock returns the given status, headers, and body. Requires one of url_path, url, url_path_pattern, or url_pattern.',
+            'description' => 'Create a stub: when a request matches the given method, path, query, headers, or body, the mock returns the given status, headers, and body. Pass json for a JSON response. Requires one of url_path, url, url_path_pattern, or url_pattern.',
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => $mappingProps,
