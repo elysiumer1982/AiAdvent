@@ -15,11 +15,27 @@ return [
     // Remote MCP servers (Streamable HTTP). Each chat turn opens a session, lists
     // tools, runs any tool calls, then deletes the session. Set 'enabled' to false
     // to skip a server. GitHub needs a token; empty means the server is skipped.
+    // An optional 'tools' list limits which of the server's tools the model sees.
     'mcp' => [
+        // Free, no key, no account, read-only, global: NWS inside the US and
+        // Open-Meteo elsewhere. Rate limited to 30 tool calls a minute.
         'weather' => [
+            'label' => "Weather (Weather That Doesn't Suck)",
+            'url' => 'https://weatherthatdoesntsuck.com/api/mcp',
+            'enabled' => true,
+            'tools' => [
+                'get_weather',
+                'get_forecast',
+                'find_best_weather_window',
+                'clothing_recommendation',
+            ],
+        ],
+        // Optional paid OpenWeather bot-forum server, off by default. It sells
+        // data per call: sign_up returns a data key, which belongs in 'token'.
+        'openweather' => [
             'label' => 'Weather (OpenWeather)',
             'url' => 'https://mcp.openweathermap.org/mcp',
-            'enabled' => true,
+            'enabled' => false,
         ],
         'github' => [
             'label' => 'GitHub',

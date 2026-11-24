@@ -50,12 +50,24 @@ function mcp_config(array $cfg): array
             continue;
         }
         $label = trim((string)($conf['label'] ?? ''));
+        // Optional 'tools' list limits which server tools the model sees. An empty
+        // list (the default) exposes every tool the server publishes.
+        $allow = [];
+        if (is_array($conf['tools'] ?? null)) {
+            foreach ($conf['tools'] as $toolName) {
+                $toolName = trim((string)$toolName);
+                if ($toolName !== '') {
+                    $allow[] = $toolName;
+                }
+            }
+        }
         $servers[(string)$name] = [
             'name' => (string)$name,
             'label' => $label !== '' ? $label : (string)$name,
             'url' => $url,
             'token' => trim((string)($conf['token'] ?? '')),
             'headers' => is_array($conf['headers'] ?? null) ? $conf['headers'] : [],
+            'allow_tools' => $allow,
         ];
     }
     return $servers;
@@ -237,6 +249,7 @@ function mcp_open_session(array $server): array
         'url' => $server['url'],
         'token' => $server['token'],
         'headers' => $server['headers'],
+        'allow_tools' => $server['allow_tools'] ?? [],
         'session_id' => null,
         'protocol' => MCP_PROTOCOL_VERSION,
         'next_id' => 1,
@@ -283,6 +296,18 @@ function mcp_open_session(array $server): array
             $cursor = $listed['result']['nextCursor'] ?? null;
             if (!is_string($cursor) || $cursor === '') {
                 break;
+            }
+        }
+        if (($session['allow_tools'] ?? []) !== []) {
+            $allowed = array_flip($session['allow_tools']);
+            $before = count($tools);
+            $tools = array_values(array_filter(
+                $tools,
+                static fn(array $tool): bool => isset($allowed[(string)($tool['name'] ?? '')])
+            ));
+            if ($tools === [] && $before > 0) {
+                error_log('MCP ' . $session['name'] . ': configured tools matched none of the '
+                    . $before . ' published tools.');
             }
         }
         $session['tools'] = $tools;
