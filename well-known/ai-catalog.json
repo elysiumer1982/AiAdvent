@@ -1,0 +1,10 @@
+{
+  "specVersion": "1.0",
+  "entries": [
+    {
+      "identifier": "urn:air:co542363.tw1.ru:mcp:wiremock",
+      "type": "application/mcp-server-card+json",
+      "url": "https://co542363.tw1.ru/ai/wiremock-mcp.php/server-card"
+    }
+  ]
+}

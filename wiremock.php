@@ -12,7 +12,7 @@ declare(strict_types=1);
 // MCP tools are exposed by wiremock-mcp.php, which calls the functions below
 // directly; the mock endpoint mock/index.php serves the stubs and admin API.
 
-const WM_VERSION = '1.0.0';
+const WM_VERSION = '1.1.0';
 const WM_MAX_MAPPINGS = 200;
 const WM_MAX_REQUESTS = 500;
 const WM_MAX_BODY_BYTES = 262144;
@@ -745,6 +745,54 @@ function wm_reset_requests(): void
     } finally {
         wm_unlock($lock);
     }
+}
+
+// Absolute URL of this MCP endpoint, derived from the live request so the
+// Server Card is correct on localhost and on the deployed host.
+function wm_mcp_public_url(array $cfg): string
+{
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (string)($_SERVER['SERVER_PORT'] ?? '') === '443' ? 'https' : 'http';
+    $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+    $script = str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? ''));
+    if ($host !== '' && $script !== '' && $script !== '/') {
+        return $scheme . '://' . $host . $script;
+    }
+    $configured = trim((string)($cfg['mcp']['wiremock']['url'] ?? ''));
+    if ($configured !== '') {
+        return $configured;
+    }
+    return 'http://localhost/wiremock-mcp.php';
+}
+
+// MCP Server Card (SEP-2127) for pre-connection discovery. Public metadata only.
+function wm_server_card(array $cfg): array
+{
+    $url = wm_mcp_public_url($cfg);
+    $website = rtrim((string)preg_replace('~/[^/]+$~', '', $url), '/');
+    return [
+        '$schema' => 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
+        'name' => 'ru.tw1.co542363/wiremock',
+        'title' => 'WireMock Mock Server',
+        'description' => 'WireMock-compatible mock server with tools to create, update, and inspect HTTP stubs.',
+        'version' => WM_VERSION,
+        'websiteUrl' => $website === '' ? $url : $website . '/',
+        'remotes' => [
+            [
+                'type' => 'streamable-http',
+                'url' => $url,
+                'supportedProtocolVersions' => ['2025-06-18'],
+                'headers' => [
+                    [
+                        'name' => 'Authorization',
+                        'description' => 'Bearer token for the WireMock MCP endpoint.',
+                        'isRequired' => true,
+                        'isSecret' => true,
+                    ],
+                ],
+            ],
+        ],
+    ];
 }
 
 function wm_public_base(array $cfg): string

@@ -23,7 +23,38 @@ $respond = static function (int $status, array $payload): void {
     exit;
 };
 
-if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$pathInfo = (string)($_SERVER['PATH_INFO'] ?? '');
+$requestPath = (string)(parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) ?? '');
+$wantsCard = rtrim($pathInfo, '/') === '/server-card'
+    || str_ends_with(rtrim($requestPath, '/'), '/server-card')
+    || isset($_GET['server-card'])
+    || isset($_GET['server_card']);
+
+// Public MCP Server Card for discovery. No token: it contains only metadata.
+if ($method === 'GET' && $wantsCard) {
+    $body = wm_json(wm_server_card($cfg));
+    $etag = '"' . substr(hash('sha256', $body), 0, 32) . '"';
+    header('Content-Type: application/mcp-server-card+json; charset=utf-8');
+    header('Access-Control-Allow-Origin: *');
+    header('Access-Control-Allow-Methods: GET');
+    header('Access-Control-Allow-Headers: Content-Type, If-None-Match');
+    header('Access-Control-Expose-Headers: ETag');
+    header('Cache-Control: public, max-age=3600');
+    header('ETag: ' . $etag);
+    $ifNoneMatch = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
+    if ($ifNoneMatch !== ''
+        && ($ifNoneMatch === $etag
+            || $ifNoneMatch === '*'
+            || trim($ifNoneMatch, " \t\"") === trim($etag, '"'))) {
+        http_response_code(304);
+        exit;
+    }
+    echo $body;
+    exit;
+}
+
+if ($method !== 'POST') {
     header('Allow: POST');
     $respond(405, [
         'jsonrpc' => '2.0',

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ru.tw1.co542363/wiremock",
+  "title": "WireMock Mock Server",
+  "description": "WireMock-compatible mock server with tools to create, update, and inspect HTTP stubs.",
+  "version": "1.1.0",
+  "websiteUrl": "https://co542363.tw1.ru/ai/",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://co542363.tw1.ru/ai/wiremock-mcp.php",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token for the WireMock MCP endpoint.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
