@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/mcp.php';
+require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/weather.php';
 
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
 // Users, tasks, messages and checkpoints live in MySQL (see config.php for the connection).
@@ -681,6 +683,44 @@ function tool_definitions(): array
         [
             'type' => 'function',
             'function' => [
+                'name' => 'make_weather_graph',
+                'description' => 'Build a graph of the hourly Margao temperature samples stored in MySQL and return its image URL. Use when the user asks for a weather graph, chart, plot, or temperature trend from the sampling service.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'job_id' => [
+                            'type' => 'integer',
+                            'description' => 'Optional sampling job id. Defaults to the latest job.',
+                        ],
+                        'hours' => [
+                            'type' => 'integer',
+                            'description' => 'How many recent hours to plot (1-168). Defaults to 48.',
+                            'minimum' => 1,
+                            'maximum' => 168,
+                        ],
+                    ],
+                ],
+            ],
+        ],
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'weather_sampling_status',
+                'description' => 'Report the hourly Margao temperature sampler: whether it is active, when it ends, when it runs next, and how many samples are stored. Use when the user asks whether the sampler is running or how much data it has.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'job_id' => [
+                            'type' => 'integer',
+                            'description' => 'Optional sampling job id. Defaults to the latest job.',
+                        ],
+                    ],
+                ],
+            ],
+        ],
+        [
+            'type' => 'function',
+            'function' => [
                 'name' => 'update_long_term_memory',
                 'description' => 'DISABLED. Long-term memory is command-only: use the /remember and /forget commands. This tool always returns an error and changes nothing.',
                 'parameters' => [
@@ -981,6 +1021,8 @@ function execute_local_tool(string $name, array $args, array $context): array
         'get_current_time' => tool_get_current_time($args),
         'random_int' => tool_random_int($args),
         'get_mars_weather' => tool_get_mars_weather($args, $context['cfg'] ?? []),
+        'make_weather_graph' => weather_tool_make_graph($args, $context),
+        'weather_sampling_status' => weather_tool_status($args, $context),
         'update_long_term_memory' => tool_update_long_term_memory($args, $context),
         default => ['error' => 'Unknown local tool: ' . $name],
     };
@@ -1133,11 +1175,16 @@ function ask_with_tools(array $messages, array $cfg, array $engine, array $opts,
                 }
                 if ($name !== '') {
                     $toolsUsed[] = $name;
-                    $toolActivity[] = [
+                    $activity = [
                         'name' => $name,
                         'arguments' => $args,
                         'ok' => !isset($toolResult['error']),
                     ];
+                    $imageUrl = $toolResult['image_url'] ?? null;
+                    if (is_string($imageUrl) && preg_match('~^https?://~i', $imageUrl)) {
+                        $activity['image_url'] = $imageUrl;
+                    }
+                    $toolActivity[] = $activity;
                 }
 
                 $encoded = json_encode($toolResult, JSON_UNESCAPED_UNICODE);
@@ -1358,28 +1405,6 @@ function checkpoint_html(array $cp, bool $actions): string
 }
 
 // ---------------------------------------------------------------------------- MySQL
-
-function db_connect(array $cfg): PDO
-{
-    static $pdo = null;
-    if ($pdo instanceof PDO) {
-        return $pdo;
-    }
-    $db = is_array($cfg['db'] ?? null) ? $cfg['db'] : [];
-    if (empty($db['name']) || empty($db['user'])) {
-        throw new RuntimeException('MySQL is not configured: add the "db" section to config.php.');
-    }
-    $dsn = 'mysql:host=' . (string)($db['host'] ?? 'localhost')
-        . ';port=' . (int)($db['port'] ?? 3306)
-        . ';dbname=' . (string)$db['name']
-        . ';charset=utf8mb4';
-    $pdo = new PDO($dsn, (string)$db['user'], (string)($db['pass'] ?? ''), [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES => false,
-    ]);
-    return $pdo;
-}
 
 function db_init(array $cfg): PDO
 {
@@ -2150,6 +2175,18 @@ $pdo = null;
 $dbError = null;
 try {
     $pdo = db_init($cfg);
+    // Opportunistic hourly sampler: runs only when a job is due, and never blocks
+    // the page on a sampler error. A host cron or GitHub Actions schedule can call
+    // weather-sampler.php?action=run instead; both paths share the same DB lock.
+    try {
+        weather_init($pdo);
+        $weatherConf = weather_config($cfg);
+        if ($weatherConf['opportunistic']) {
+            weather_run_due($pdo, $cfg);
+        }
+    } catch (Throwable $e) {
+        error_log('Weather sampler: ' . $e->getMessage());
+    }
 } catch (Throwable $e) {
     $dbError = 'Database error: ' . $e->getMessage();
 }
@@ -3009,6 +3046,9 @@ details.think .text{border:0;padding:0;margin-top:4px;color:hsl(38,22%,82%)}
 .tool-name{color:var(--tool);font-weight:600}
 .tool-call.error .tool-name{color:var(--danger)}
 .tool-args{color:hsl(275,20%,80%)}
+.tool-call.has-image{flex:1 0 100%}
+.tool-graph{display:block;flex:1 0 100%;margin-top:6px}
+.tool-graph img{display:block;width:100%;max-width:1000px;height:auto;border:1px solid var(--border);border-radius:6px;background:#0d1017}
 form{margin-top:8px}
 label{display:block;margin:8px 0;color:var(--text-weak)}
 .hint{color:var(--text-weak);font-size:12px;align-self:center;max-width:640px}
@@ -3133,12 +3173,13 @@ if (($message['role'] ?? '') !== 'user') {
 <?php foreach ($toolActivity as $call): ?>
 <?php $callName = (string)($call['name'] ?? ''); ?>
 <?php $callArgs = is_array($call['arguments'] ?? null) ? $call['arguments'] : []; ?>
-<div class="tool-call<?= (($call['ok'] ?? true) === false) ? ' error' : '' ?>"><span class="tool-name"><?= h($callName) ?></span><?php
+<?php $callImage = is_string($call['image_url'] ?? null) && preg_match('~^https?://~i', (string)$call['image_url']) ? (string)$call['image_url'] : ''; ?>
+<div class="tool-call<?= (($call['ok'] ?? true) === false) ? ' error' : '' ?><?= $callImage !== '' ? ' has-image' : '' ?>"><span class="tool-name"><?= h($callName) ?></span><?php
 $argsJson = $callArgs === [] ? '' : json_encode($callArgs, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
     echo '<span class="tool-args">' . h($argsJson) . '</span>';
 }
-?></div>
+?><?php if ($callImage !== ''): ?><a class="tool-graph" href="<?= h($callImage) ?>" target="_blank" rel="noopener noreferrer"><img src="<?= h($callImage) ?>" alt="Weather graph"></a><?php endif; ?></div>
 <?php endforeach; ?>
 </div>
 <?php endif; ?>

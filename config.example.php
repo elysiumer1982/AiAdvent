@@ -85,6 +85,21 @@ return [
     //     // hostname (for example https://mock.example.com). Defaults to remote_url.
     //     'base_url' => '',
     // ],
+    // Hourly weather sampling. The sampler calls the weather MCP tool above once
+    // per hour, stores every attempt in MySQL, and stops itself when the job ends.
+    // sampler_token protects weather-sampler.php; use a long random value.
+    // graph_url is optional: leave it empty to derive the URL from the request.
+    'weather' => [
+        'sampler_token' => 'CHANGE_ME_WEATHER_SAMPLER_TOKEN',
+        'location' => 'Margao',
+        'units' => 'metric',
+        'duration_hours' => 48,
+        'timezone' => 'Asia/Kolkata',
+        'graph_url' => '',
+        // Run a due sample on normal page loads as a fallback when no host cron
+        // is available. Set to false when an external scheduler calls the endpoint.
+        'opportunistic' => true,
+    ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [
         'user1' => 'CHANGE_ME_1',

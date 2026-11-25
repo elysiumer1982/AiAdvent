@@ -435,7 +435,7 @@ function mcp_prompt(array $sessions): string
 }
 
 // Calls one MCP tool and flattens its content blocks into model-friendly text.
-function mcp_call_tool(array &$session, string $tool, array $args): array
+function mcp_call_tool(array &$session, string $tool, array $args, int $maxChars = MCP_MAX_RESULT_CHARS): array
 {
     $response = mcp_rpc($session, 'tools/call', [
         'name' => $tool,
@@ -467,9 +467,12 @@ function mcp_call_tool(array &$session, string $tool, array $args): array
             $parts[] = '[' . $type . ']';
         }
     }
+    $textOnly = trim(implode("\n", array_filter($parts, static fn($part) => trim((string)$part) !== '')));
     if (isset($result['structuredContent'])) {
         $encoded = json_encode($result['structuredContent'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        if (is_string($encoded)) {
+        // Many servers mirror the text payload in structuredContent; appending it
+        // would duplicate the same JSON and break strict JSON parsing.
+        if (is_string($encoded) && trim($encoded) !== $textOnly) {
             $parts[] = $encoded;
         }
     }
@@ -478,12 +481,17 @@ function mcp_call_tool(array &$session, string $tool, array $args): array
     if ($text === '') {
         $text = '(no content)';
     }
-    if (mcp_length($text) > MCP_MAX_RESULT_CHARS) {
-        $text = mcp_cut($text, MCP_MAX_RESULT_CHARS) . "\n[truncated]";
+    if ($maxChars > 0 && mcp_length($text) > $maxChars) {
+        $text = mcp_cut($text, $maxChars) . "\n[truncated]";
     }
 
     if (!empty($result['isError'])) {
         return ['error' => $text];
     }
-    return ['content' => $text, 'server' => (string)$session['name'], 'tool' => $tool];
+    return [
+        'content' => $text,
+        'text' => $textOnly !== '' ? $textOnly : $text,
+        'server' => (string)$session['name'],
+        'tool' => $tool,
+    ];
 }

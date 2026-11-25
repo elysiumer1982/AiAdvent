@@ -1,0 +1,40 @@
+name: Weather sampler
+
+# Calls the token-protected sampler endpoint once an hour. The endpoint is
+# idempotent and uses a MySQL advisory lock, so overlapping runs are safe.
+#
+# Required repository secrets:
+#   WEATHER_SAMPLER_URL    e.g. https://co542363.tw1.ru/ai/weather-sampler.php
+#   WEATHER_SAMPLER_TOKEN  the value of weather.sampler_token in config.php
+#
+# GitHub schedules run in UTC and may be delayed a few minutes. The app also
+# runs a due check on normal page loads, so a delayed run is still picked up.
+
+on:
+  schedule:
+    - cron: '5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run due weather samples
+        env:
+          SAMPLER_URL: ${{ secrets.WEATHER_SAMPLER_URL }}
+          SAMPLER_TOKEN: ${{ secrets.WEATHER_SAMPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SAMPLER_URL}" ] || [ -z "${SAMPLER_TOKEN}" ]; then
+            echo "WEATHER_SAMPLER_URL and WEATHER_SAMPLER_TOKEN secrets are required." >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 120 \
+            --request POST \
+            --header "X-Sampler-Token: ${SAMPLER_TOKEN}" \
+            --header "Accept: application/json" \
+            "${SAMPLER_URL}?action=run"
