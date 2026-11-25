@@ -432,11 +432,12 @@ LOCAL TOOLS
 You can call the following local tools, and you should prefer them over guessing when they are relevant:
 - find_task_answer: search the ENTIRE stored conversation history (including messages older than the recent window and messages already folded into the current-task memory) for the answer to an earlier task or question.
 - get_current_time: get the current date and time in a specific IANA timezone (for example Europe/Moscow or America/New_York).
+- get_mars_weather: read the static weather report for Mars from the self-hosted mock server. Use it when the user asks about weather on Mars.
 - random_int: generate a cryptographically secure random integer between min and max (inclusive).
 
 Remote MCP tools may also be available in this request; their names start with mcp_<server>_<tool>. Use them for live weather, GitHub work, tldraw canvas diagrams, and WireMock mock stubs, and prefer them over guessing. MCP tools can change external state or cost money: never sign up, top up, pay, delete, publish, or post unless the user explicitly asked for that exact action, and confirm first when the request is ambiguous. The WireMock tools create and delete stubs on a public mock server: never create a stub that imitates a login, password, payment, or credential page, and never put real secrets in a stub response.
 
-Use a tool whenever the answer depends on the full history, the current date/time, a random number, live weather, GitHub data, a tldraw canvas change, or a mock server stub. Call the tool instead of guessing; never invent a time or a random number. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
+Use a tool whenever the answer depends on the full history, the current date/time, a random number, live weather, Mars weather, GitHub data, a tldraw canvas change, or a mock server stub. Call the tool instead of guessing; never invent a time or a random number. Only call tools that the current request needs; do not repeat a tool call for an earlier request.
 Long-term memory (base rules and facts) is read-only in chat. You cannot add, change, or forget it, and no tool can change it. Only the user's /remember <key> = <value> and /forget <key> commands change facts. If the user asks you to remember or forget something, tell them to send that exact command. The update_long_term_memory tool is disabled and always returns an error.
 Invariant rules are separate hard constraints. You cannot add, change, relax, or clear them with a tool or a normal chat message. Only the user's /invariant command changes them; if the user asks in chat to change an invariant rule, tell them to send /invariant <complete new rules>.
 Never claim that you used a tool unless you actually called it in this turn. If you use a local tool, mention it briefly in your final answer.
@@ -663,6 +664,17 @@ function tool_definitions(): array
                         'max' => ['type' => 'integer', 'description' => 'Inclusive upper bound.'],
                     ],
                     'required' => ['min', 'max'],
+                ],
+            ],
+        ],
+        [
+            'type' => 'function',
+            'function' => [
+                'name' => 'get_mars_weather',
+                'description' => 'Get the current static weather report for Mars from the self-hosted mock server. Use whenever the user asks about weather on Mars.',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => new stdClass(),
                 ],
             ],
         ],
@@ -897,6 +909,63 @@ function tool_random_int(array $args): array
     ];
 }
 
+// Reads the static Mars weather stub from the self-hosted mock server. The stub
+// lives at <mock>/api/weather/mars; its base is derived from the WireMock MCP
+// server URL, so no separate setting is needed.
+function tool_get_mars_weather(array $args, array $cfg): array
+{
+    $base = rtrim((string)($cfg['wiremock']['base_url'] ?? ''), '/');
+    if ($base === '') {
+        $mcpUrl = trim((string)($cfg['mcp']['wiremock']['url'] ?? ''));
+        if ($mcpUrl !== '') {
+            $base = rtrim((string)preg_replace('~/[^/]+\.php$~', '', $mcpUrl), '/');
+            if ($base !== '') {
+                $base .= '/mock';
+            }
+        }
+    }
+    if ($base === '') {
+        return ['error' => 'The mock server URL is not configured. Set mcp.wiremock.url in config.php.'];
+    }
+    $url = $base . '/api/weather/mars';
+
+    $ch = curl_init($url);
+    if ($ch === false) {
+        return ['error' => 'Cannot initialize cURL for the Mars weather request.'];
+    }
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 2,
+        CURLOPT_FORBID_REUSE => true,
+        CURLOPT_FRESH_CONNECT => true,
+        CURLOPT_HTTPHEADER => ['Accept: application/json', 'User-Agent: ai-text-webapp/1.0'],
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $error = curl_error($ch);
+    curl_close($ch);
+
+    if ($body === false) {
+        return ['error' => 'Mars weather request failed: ' . ($error !== '' ? $error : 'unknown cURL error')];
+    }
+    if ($status < 200 || $status >= 300) {
+        return ['error' => 'The Mars weather mock returned HTTP ' . $status . '.'];
+    }
+    $decoded = json_decode((string)$body, true);
+    if (!is_array($decoded)) {
+        return ['error' => 'The Mars weather mock returned invalid JSON.'];
+    }
+
+    return [
+        'source' => 'mock server',
+        'url' => $url,
+        'weather' => $decoded,
+    ];
+}
+
 function tool_update_long_term_memory(array $args, array $context): array
 {
     return [
@@ -911,6 +980,7 @@ function execute_local_tool(string $name, array $args, array $context): array
         'find_task_answer' => tool_find_task_answer($args, $context),
         'get_current_time' => tool_get_current_time($args),
         'random_int' => tool_random_int($args),
+        'get_mars_weather' => tool_get_mars_weather($args, $context['cfg'] ?? []),
         'update_long_term_memory' => tool_update_long_term_memory($args, $context),
         default => ['error' => 'Unknown local tool: ' . $name],
     };
@@ -2595,6 +2665,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'summarized_upto' => $summarizedUpto,
                 'pdo' => $pdo,
                 'user_id' => (int)$user['id'],
+                'cfg' => $cfg,
             ]);
             $toolsUsed = $result['tools_used'];
             $toolActivity = $result['tool_activity'];
@@ -2647,6 +2718,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     'summarized_upto' => $summarizedUpto,
                     'pdo' => $pdo,
                     'user_id' => (int)$user['id'],
+                    'cfg' => $cfg,
                 ]);
                 $invariantRewrites++;
                 $invariantSeconds += (float)$retry['duration'];

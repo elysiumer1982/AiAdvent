@@ -1,0 +1,25 @@
+{
+  "name": "mars-weather",
+  "priority": 5,
+  "request": {
+    "method": "GET",
+    "urlPath": "/api/weather/mars"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "location": "Mars",
+      "sol": 1234,
+      "condition": "Clear and dusty",
+      "temperature_c": -63,
+      "high_c": -20,
+      "low_c": -90,
+      "wind": "17 km/h NW",
+      "pressure_pa": 610,
+      "description": "Cold and dry with a light dust haze. A pressure suit is required."
+    }
+  }
+}
