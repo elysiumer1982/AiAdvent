@@ -71,6 +71,20 @@ return [
             ],
         ],
     ],
+    // Optional: point the WireMock MCP tools at a real Java WireMock server
+    // instead of the PHP mock store. The host cannot run Java, so leave this
+    // block out there and use the local backend. When remote_url is set, every
+    // tool proxies to that server's /__admin API and the PHP mock is bypassed.
+    // 'wiremock' => [
+    //     'remote_url' => 'http://127.0.0.1:8089',
+    //     // Optional bearer token if the remote admin API is protected.
+    //     'remote_token' => '',
+    //     // Optional extra admin headers, for example a reverse-proxy auth header.
+    //     'remote_headers' => ['X-Admin-Token' => 'CHANGE_ME'],
+    //     // Optional public base for call_url when the server is reached by another
+    //     // hostname (for example https://mock.example.com). Defaults to remote_url.
+    //     'base_url' => '',
+    // ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [
         'user1' => 'CHANGE_ME_1',

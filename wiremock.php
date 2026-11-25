@@ -23,11 +23,22 @@ function wm_config(array $cfg): array
 {
     $mcp = is_array($cfg['mcp']['wiremock'] ?? null) ? $cfg['mcp']['wiremock'] : [];
     $own = is_array($cfg['wiremock'] ?? null) ? $cfg['wiremock'] : [];
+    $remoteHeaders = [];
+    if (is_array($own['remote_headers'] ?? null)) {
+        foreach ($own['remote_headers'] as $name => $value) {
+            $remoteHeaders[(string)$name] = (string)$value;
+        }
+    }
     return [
         // One secret protects both the MCP endpoint and the admin API.
         'token' => trim((string)($mcp['token'] ?? $own['token'] ?? '')),
         // Optional public base URL override; otherwise derived from the request.
         'base_url' => trim((string)($own['base_url'] ?? '')),
+        // When set, the MCP tools manage a real Java WireMock server over HTTP
+        // instead of the JSON store in mock/data.
+        'remote_url' => rtrim(trim((string)($own['remote_url'] ?? $mcp['remote_url'] ?? '')), '/'),
+        'remote_token' => trim((string)($own['remote_token'] ?? $mcp['remote_token'] ?? '')),
+        'remote_headers' => $remoteHeaders,
     ];
 }
 
@@ -978,6 +989,319 @@ function wm_admin_request(array $cfg, string $method, string $path, array $reque
 }
 
 // ---------------------------------------------------------------------------
+// Remote backend: when wiremock.remote_url is set, the MCP tools manage a real
+// Java WireMock server over its /__admin HTTP API instead of the JSON store in
+// mock/data. The host cannot run Java, so this mode is opt-in.
+
+function wm_remote_enabled(array $cfg): bool
+{
+    return wm_config($cfg)['remote_url'] !== '';
+}
+
+// Sends one HTTP request and decodes a JSON response. Throws on transport errors.
+function wm_http_json(string $method, string $url, array $headers = [], $body = null): array
+{
+    if (!function_exists('curl_init')) {
+        throw new RuntimeException('The PHP cURL extension is required for the remote WireMock backend.');
+    }
+    $ch = curl_init($url);
+    if ($ch === false) {
+        throw new RuntimeException('Cannot initialize cURL for the remote WireMock request.');
+    }
+    $headerLines = [];
+    foreach ($headers as $name => $value) {
+        $headerLines[] = $name . ': ' . $value;
+    }
+    $options = [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CUSTOMREQUEST => strtoupper($method),
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 20,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_FORBID_REUSE => true,
+        CURLOPT_FRESH_CONNECT => true,
+        CURLOPT_HTTPHEADER => $headerLines,
+        CURLOPT_USERAGENT => 'ai-text-webapp-wiremock/' . WM_VERSION,
+    ];
+    if ($body !== null) {
+        $options[CURLOPT_POSTFIELDS] = is_string($body) ? $body : wm_json($body);
+    }
+    curl_setopt_array($ch, $options);
+    $raw = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $error = curl_error($ch);
+    curl_close($ch);
+
+    if ($raw === false) {
+        throw new RuntimeException('Remote WireMock request failed: '
+            . ($error !== '' ? $error : 'unknown cURL error'));
+    }
+    $decoded = $raw === '' ? null : json_decode((string)$raw, true);
+    return ['status' => $status, 'body' => (string)$raw, 'json' => $decoded];
+}
+
+// Calls the remote admin API. With $allow404, a missing resource is returned
+// instead of thrown so delete can report a clean "not found".
+function wm_remote_request(array $cfg, string $method, string $path, $body = null, bool $allow404 = false): array
+{
+    $conf = wm_config($cfg);
+    if ($conf['remote_url'] === '') {
+        throw new RuntimeException('The remote WireMock URL is not configured.');
+    }
+    $headers = ['Accept' => 'application/json'];
+    if ($body !== null) {
+        $headers['Content-Type'] = 'application/json';
+    }
+    if ($conf['remote_token'] !== '') {
+        $headers['Authorization'] = 'Bearer ' . $conf['remote_token'];
+    }
+    foreach ($conf['remote_headers'] as $name => $value) {
+        $headers[$name] = $value;
+    }
+
+    $result = wm_http_json($method, $conf['remote_url'] . $path, $headers, $body);
+    if ($allow404 && $result['status'] === 404) {
+        return $result;
+    }
+    if ($result['status'] < 200 || $result['status'] >= 300) {
+        $detail = '';
+        if (is_array($result['json'])) {
+            $detail = (string)($result['json']['message'] ?? $result['json']['error'] ?? '');
+        }
+        if ($detail === '') {
+            $detail = wm_text_cut(trim($result['body']), 300);
+        }
+        throw new RuntimeException('Remote WireMock returned HTTP ' . $result['status']
+            . ($detail !== '' ? ': ' . $detail : '.'));
+    }
+    return $result;
+}
+
+// Fetches remote mappings in the same item shape the local store uses, so the
+// existing summaries, sorting, and matcher can be reused.
+function wm_remote_mapping_items(array $cfg): array
+{
+    $result = wm_remote_request($cfg, 'GET', '/__admin/mappings?limit=1000');
+    $mappings = is_array($result['json']['mappings'] ?? null) ? $result['json']['mappings'] : [];
+    $items = [];
+    $seq = 0;
+    foreach ($mappings as $mapping) {
+        if (!is_array($mapping)) {
+            continue;
+        }
+        $items[] = ['seq' => $seq++, 'mapping' => $mapping];
+    }
+    return $items;
+}
+
+function wm_remote_requests(array $cfg): array
+{
+    $result = wm_remote_request($cfg, 'GET', '/__admin/requests?limit=1000');
+    $requests = is_array($result['json']['requests'] ?? null) ? $result['json']['requests'] : [];
+    return array_values(array_filter($requests, 'is_array'));
+}
+
+function wm_mcp_call_tool_remote(array $cfg, string $name, array $args): array
+{
+    $conf = wm_config($cfg);
+    // Public base used in call_url/absolute_url; admin calls always use remote_url.
+    $publicBase = $conf['base_url'] !== '' ? $conf['base_url'] : $conf['remote_url'];
+
+    switch ($name) {
+        case 'get_mock_info':
+            $health = [];
+            try {
+                $health = wm_remote_request($cfg, 'GET', '/__admin/health')['json'];
+            } catch (Throwable $e) {
+                $health = ['status' => 'unreachable', 'message' => $e->getMessage()];
+            }
+            $requestCount = 0;
+            try {
+                $probe = wm_remote_request($cfg, 'GET', '/__admin/requests?limit=1');
+                $requestCount = (int)($probe['json']['meta']['total'] ?? 0);
+            } catch (Throwable $e) {
+                $requestCount = 0;
+            }
+            return [
+                'backend' => 'remote-java-wiremock',
+                'base_url' => $publicBase,
+                'admin_url' => $conf['remote_url'] . '/__admin',
+                'health' => is_array($health) ? (string)($health['status'] ?? '') : '',
+                'version' => is_array($health) ? (string)($health['version'] ?? '') : '',
+                'mappings' => count(wm_remote_mapping_items($cfg)),
+                'requests' => $requestCount,
+                'note' => 'Tools proxy to the remote Java WireMock server. Stubs are served under base_url; '
+                    . 'the local PHP mock store is not used while wiremock.remote_url is set.',
+            ];
+
+        case 'list_mappings':
+            $limit = max(1, min(WM_MAX_MAPPINGS, (int)($args['limit'] ?? 50)));
+            $items = wm_sorted_mappings(wm_remote_mapping_items($cfg));
+            $summaries = [];
+            foreach (array_slice($items, 0, $limit) as $item) {
+                $summaries[] = wm_mapping_summary($item['mapping']);
+            }
+            return [
+                'backend' => 'remote-java-wiremock',
+                'mappings' => $summaries,
+                'total' => count($items),
+                'returned' => count($summaries),
+            ];
+
+        case 'get_mapping':
+            $id = trim((string)($args['id'] ?? ''));
+            if ($id === '') {
+                throw new InvalidArgumentException('id is required.');
+            }
+            $result = wm_remote_request($cfg, 'GET', '/__admin/mappings/' . rawurlencode($id), null, true);
+            if ($result['status'] === 404 || !is_array($result['json'])) {
+                throw new InvalidArgumentException('No mapping with id ' . $id . '.');
+            }
+            return ['backend' => 'remote-java-wiremock', 'mapping' => $result['json']];
+
+        case 'create_mapping':
+            $mapping = wm_mapping_from_args($args);
+            $created = wm_remote_request($cfg, 'POST', '/__admin/mappings', $mapping);
+            $stored = is_array($created['json']) ? $created['json'] : $mapping;
+            $id = (string)($stored['id'] ?? $mapping['id']);
+            $result = [
+                'backend' => 'remote-java-wiremock',
+                'id' => $id,
+                'mapping' => $stored,
+            ];
+            $request = is_array($stored['request'] ?? null) ? $stored['request'] : $mapping['request'];
+            if (isset($request['urlPath'])) {
+                $result['call_url'] = $publicBase . $request['urlPath'];
+            } elseif (isset($request['url'])) {
+                $result['call_url'] = $publicBase . $request['url'];
+            }
+            return $result;
+
+        case 'update_mapping':
+            $id = trim((string)($args['id'] ?? ''));
+            if ($id === '') {
+                throw new InvalidArgumentException('id is required.');
+            }
+            $mapping = wm_mapping_from_args($args, $id);
+            $updated = wm_remote_request($cfg, 'PUT', '/__admin/mappings/' . rawurlencode($id), $mapping);
+            return [
+                'backend' => 'remote-java-wiremock',
+                'id' => $id,
+                'mapping' => is_array($updated['json']) ? $updated['json'] : $mapping,
+            ];
+
+        case 'delete_mapping':
+            $id = trim((string)($args['id'] ?? ''));
+            if ($id === '') {
+                throw new InvalidArgumentException('id is required.');
+            }
+            $deleted = wm_remote_request($cfg, 'DELETE', '/__admin/mappings/' . rawurlencode($id), null, true);
+            if ($deleted['status'] === 404) {
+                throw new InvalidArgumentException('No mapping with id ' . $id . '.');
+            }
+            return ['backend' => 'remote-java-wiremock', 'deleted' => true, 'id' => $id];
+
+        case 'reset_mappings':
+            wm_remote_request($cfg, 'POST', '/__admin/mappings/reset');
+            return ['backend' => 'remote-java-wiremock', 'reset' => true];
+
+        case 'list_requests':
+            $limit = max(1, min(100, (int)($args['limit'] ?? 20)));
+            $methodFilter = strtoupper(trim((string)($args['method'] ?? '')));
+            $urlFilter = trim((string)($args['url_contains'] ?? ''));
+            $matchedFilter = array_key_exists('matched', $args) ? (bool)$args['matched'] : null;
+            $items = array_reverse(wm_remote_requests($cfg));
+            $selected = [];
+            foreach ($items as $entry) {
+                $req = is_array($entry['request'] ?? null) ? $entry['request'] : [];
+                $entryMethod = strtoupper((string)($req['method'] ?? ''));
+                $entryUrl = (string)($req['url'] ?? '');
+                $entryMatched = (bool)($entry['wasMatched'] ?? false);
+                if ($methodFilter !== '' && $entryMethod !== $methodFilter) {
+                    continue;
+                }
+                if ($urlFilter !== '' && !str_contains($entryUrl, $urlFilter)) {
+                    continue;
+                }
+                if ($matchedFilter !== null && $entryMatched !== $matchedFilter) {
+                    continue;
+                }
+                $stub = is_array($entry['stubMapping'] ?? null) ? $entry['stubMapping'] : [];
+                $selected[] = [
+                    'id' => (string)($entry['id'] ?? ''),
+                    'at' => (string)($req['loggedDateString'] ?? ''),
+                    'method' => $entryMethod,
+                    'url' => $entryUrl,
+                    'matched' => $entryMatched,
+                    'mapping_id' => (string)($stub['id'] ?? ''),
+                    'mapping_name' => (string)($stub['name'] ?? ''),
+                    'body' => wm_text_cut((string)($req['body'] ?? ''), 500),
+                ];
+                if (count($selected) >= $limit) {
+                    break;
+                }
+            }
+            return [
+                'backend' => 'remote-java-wiremock',
+                'requests' => $selected,
+                'total' => count($items),
+                'returned' => count($selected),
+            ];
+
+        case 'reset_requests':
+            wm_remote_request($cfg, 'DELETE', '/__admin/requests');
+            return ['backend' => 'remote-java-wiremock', 'reset' => true];
+
+        case 'match_request':
+            $path = trim((string)($args['url_path'] ?? ''));
+            if ($path === '') {
+                throw new InvalidArgumentException('url_path is required.');
+            }
+            if (!str_starts_with($path, '/')) {
+                $path = '/' . $path;
+            }
+            $queryParams = [];
+            $query = '';
+            if (isset($args['query']) && is_array($args['query'])) {
+                $pairs = [];
+                foreach ($args['query'] as $key => $value) {
+                    $queryParams[(string)$key] = [(string)$value];
+                    $pairs[] = rawurlencode((string)$key) . '=' . rawurlencode((string)$value);
+                }
+                $query = implode('&', $pairs);
+            }
+            $headers = [];
+            if (isset($args['headers']) && is_array($args['headers'])) {
+                foreach ($args['headers'] as $key => $value) {
+                    $headers[strtolower((string)$key)] = (string)$value;
+                }
+            }
+            $request = [
+                'method' => strtoupper(trim((string)($args['method'] ?? 'GET'))),
+                'path' => $path,
+                'query' => $query,
+                'url' => $query === '' ? $path : $path . '?' . $query,
+                'absolute_url' => $publicBase . $path . ($query === '' ? '' : '?' . $query),
+                'query_params' => $queryParams,
+                'headers' => $headers,
+                'body' => (string)($args['body'] ?? ''),
+            ];
+            // WireMock has no exact hypothetical-match endpoint, so this uses the
+            // local subset matcher over the remote mappings.
+            $mapping = wm_find_mapping(wm_remote_mapping_items($cfg), $request);
+            return [
+                'backend' => 'remote-java-wiremock',
+                'matched' => $mapping !== null,
+                'mapping' => $mapping === null ? null : wm_mapping_summary($mapping),
+                'matcher' => 'local-subset',
+            ];
+
+        default:
+            throw new InvalidArgumentException('Unknown tool: ' . $name . '.');
+    }
+}
+
+// ---------------------------------------------------------------------------
 // MCP endpoint (JSON-RPC 2.0 over Streamable HTTP, POST only, no sessions).
 
 function wm_mcp_tool_definitions(): array
@@ -1119,6 +1443,10 @@ function wm_tool_text(array $payload): string
 
 function wm_mcp_call_tool(array $cfg, string $name, array $args): array
 {
+    if (wm_remote_enabled($cfg)) {
+        return wm_mcp_call_tool_remote($cfg, $name, $args);
+    }
+
     switch ($name) {
         case 'get_mock_info':
             return [
@@ -1293,6 +1621,14 @@ function wm_mcp_handle(array $cfg, $payload): ?array
     };
 
     if ($method === 'initialize') {
+        $remote = wm_remote_enabled($cfg);
+        $instructions = $remote
+            ? 'MCP bridge to a real Java WireMock server at ' . wm_config($cfg)['remote_url']
+                . '. Create stubs with create_mapping, then call the returned call_url on that server. '
+                . 'Inspect traffic with list_requests. match_request uses a local subset matcher over the remote mappings. '
+                . 'All tools are read-write on that WireMock server only.'
+            : 'Self-hosted WireMock-compatible mock server. Create stubs with create_mapping, then call '
+                . 'the returned call_url. Inspect traffic with list_requests. All tools are read-write on this mock server only.';
         return [
             'jsonrpc' => '2.0',
             'id' => $id,
@@ -1300,8 +1636,7 @@ function wm_mcp_handle(array $cfg, $payload): ?array
                 'protocolVersion' => '2025-06-18',
                 'capabilities' => ['tools' => ['listChanged' => false]],
                 'serverInfo' => ['name' => 'wiremock-mcp', 'version' => WM_VERSION],
-                'instructions' => 'Self-hosted WireMock-compatible mock server. Create stubs with create_mapping, then call '
-                    . 'the returned call_url. Inspect traffic with list_requests. All tools are read-write on this mock server only.',
+                'instructions' => $instructions,
             ],
         ];
     }
