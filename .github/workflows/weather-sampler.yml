@@ -1,18 +1,15 @@
 name: Weather sampler
 
-# Calls the token-protected sampler endpoint once an hour. The endpoint is
-# idempotent and uses a MySQL advisory lock, so overlapping runs are safe.
+# Scheduled runs are disabled: the repository has no WEATHER_SAMPLER_URL /
+# WEATHER_SAMPLER_TOKEN secrets, so every cron run failed and sent mail.
+# The hourly sampling now runs elsewhere (the app also performs a due check on
+# normal page loads). This workflow is kept for manual, one-off runs only.
 #
-# Required repository secrets:
-#   WEATHER_SAMPLER_URL    e.g. https://co542363.tw1.ru/ai/weather-sampler.php
-#   WEATHER_SAMPLER_TOKEN  the value of weather.sampler_token in config.php
-#
-# GitHub schedules run in UTC and may be delayed a few minutes. The app also
-# runs a due check on normal page loads, so a delayed run is still picked up.
+# To re-enable hourly runs, add both repository secrets and restore:
+#   schedule:
+#     - cron: '5 * * * *'
 
 on:
-  schedule:
-    - cron: '5 * * * *'
   workflow_dispatch:
 
 permissions:
