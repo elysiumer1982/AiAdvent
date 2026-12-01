@@ -100,6 +100,31 @@ return [
         // is available. Set to false when an external scheduler calls the endpoint.
         'opportunistic' => true,
     ],
+    // RAG indexing for a CSV export. The data file lives under the app's data/
+    // folder, which has an .htaccess that denies direct HTTP access.
+    // rag-index.php and rag-report.php require rag.token. The embedding endpoint
+    // is OpenAI-compatible; text-embedding-3-small is 1536 dimensions.
+    'rag' => [
+        'token' => 'CHANGE_ME_RAG_TOKEN',
+        'data_path' => __DIR__ . '/data/Discover_2026-December-01_34.csv',
+        'embedding_url' => 'https://opencode.ai/inference/go/openai/v1/embeddings',
+        // Must be a model the host's gateway can reach. text-embedding-3-small
+        // works locally but can fail from some hosts with
+        // "Upstream request failed: Endpoint is unavailable." gemini-embedding-2
+        // and qwen3-embedding-8b both work and honour the dimensions option.
+        'embedding_model' => 'gemini-embedding-2',
+        // Dimensions returned by the model (Matryoshka truncation). 1536 keeps
+        // the schema identical to OpenAI's small model while halving storage.
+        'embedding_dim' => 1536,
+        // Inputs per request. Gemini's embedding endpoint rejects more than 100.
+        'batch_size' => 64,
+        // Size strategy: fixed character windows with overlap.
+        'size_chars' => 1024,
+        'overlap_chars' => 128,
+        // Structure strategy: one chunk per CSV event; split longer events at
+        // whitespace and repeat the metadata header.
+        'structure_max_chars' => 6000,
+    ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [
         'user1' => 'CHANGE_ME_1',

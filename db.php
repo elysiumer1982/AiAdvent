@@ -3,10 +3,12 @@ declare(strict_types=1);
 
 // Shared MySQL connection. index.php, weather.php and the sampler endpoints all
 // use this one definition so they see the same settings and one PDO per request.
-function db_connect(array $cfg): PDO
+// Pass $fresh = true to replace a connection that a long-running request has
+// outlived (the host closes idle connections, giving "MySQL server has gone away").
+function db_connect(array $cfg, bool $fresh = false): PDO
 {
     static $pdo = null;
-    if ($pdo instanceof PDO) {
+    if (!$fresh && $pdo instanceof PDO) {
         return $pdo;
     }
     $db = is_array($cfg['db'] ?? null) ? $cfg['db'] : [];
