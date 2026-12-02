@@ -1,14 +1,19 @@
 <?php
 declare(strict_types=1);
 
-// RAG storage and indexing for the Discover CSV export.
+// RAG storage and indexing for external event/log exports.
+//
+// Two source formats are supported: the Sentry Discover CSV (one row per
+// event) and the Explore logs JSON (structured log records plus separate
+// stack-trace lines, grouped into events by the loader).
 //
 // Two chunking strategies are supported:
-//   size       - fixed-width character windows with overlap, ignoring record
+//   size       - fixed-width character windows with overlap, ignoring event
 //                boundaries (the usual naive splitter).
-//   structure  - one chunk per CSV event, with a metadata header (title,
-//                project, timestamp, user). Oversized events are split at
-//                whitespace and the header is repeated.
+//   structure  - one chunk per event, with a metadata header (CSV: title,
+//                project, timestamp, user; JSON: title, service, time, level,
+//                logger, container, namespace, pod, trace). Oversized events
+//                are split at whitespace and the header is repeated.
 //
 // Every chunk records whether a boundary cut an event or a word, and whether
 // the chunk starts with its own event context. Those flags drive the
@@ -178,7 +183,7 @@ function rag_source_path(array $rag): string
     if ($path !== '') {
         return $path;
     }
-    return dirname(__DIR__, 2) . '/rag/Discover_2026-December-01_34.csv';
+    return dirname(__DIR__, 2) . '/rag/Explore-logs-2026-12-02_12_56_53.json';
 }
 
 function rag_clean_field(string $value): string
@@ -187,7 +192,246 @@ function rag_clean_field(string $value): string
     return trim(preg_replace('/\s+/u', ' ', $value) ?? $value);
 }
 
+// Source files may be either the Sentry Discover CSV export or the Explore
+// logs JSON export. The two formats carry different metadata but both are
+// reduced to the same event stream: an ordered list of text events with the
+// byte offsets needed by the size splitter and the cut metrics.
+function rag_source_kind(string $path): string
+{
+    $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+    return in_array($ext, ['json', 'jsonl', 'ndjson'], true) ? 'json' : 'csv';
+}
+
+function rag_json_line(string $value): string
+{
+    return rag_clean_field($value);
+}
+
+// Stack traces keep their line breaks: each frame on its own line is easier to
+// read, easier to split at whitespace, and closer to the text a human searches.
+function rag_json_body(string $value): string
+{
+    $value = str_replace(["\r\n", "\r"], "\n", $value);
+    $lines = array_map(static fn(string $line): string => rtrim($line), explode("\n", $value));
+    return trim(implode("\n", $lines));
+}
+
+// Wrapper timestamps in the Explore export are epoch nanoseconds. Normalise
+// them to the same ISO shape the structured records carry.
+function rag_ns_time(int|string $value): string
+{
+    $ns = (int)$value;
+    if ($ns <= 0) {
+        return '';
+    }
+    $seconds = intdiv($ns, 1000000000);
+    $fraction = $ns % 1000000000;
+    return gmdate('Y-m-d\TH:i:s', $seconds)
+        . '.' . str_pad((string)$fraction, 9, '0', STR_PAD_LEFT)
+        . 'Z';
+}
+
+function rag_json_header(int $event, array $meta, string $title): string
+{
+    $lines = ['[event ' . $event . ']', 'title: ' . ($title !== '' ? $title : '-')];
+    foreach ([
+        'service' => $meta['project'] ?? '',
+        'time' => $meta['time'] ?? '',
+        'level' => $meta['level'] ?? '',
+        'logger' => $meta['logger'] ?? '',
+        'container' => $meta['container'] ?? '',
+        'namespace' => $meta['namespace'] ?? '',
+        'pod' => $meta['pod'] ?? '',
+        'trace' => $meta['trace'] ?? '',
+    ] as $label => $value) {
+        $value = rag_clean_field((string)$value);
+        if ($value !== '') {
+            $lines[] = $label . ': ' . $value;
+        }
+    }
+    $lines[] = 'message:';
+    return implode("\n", $lines) . "\n";
+}
+
+function rag_push_event(string &$stream, array &$events, int $number, string $title, string $body, array $meta): void
+{
+    $body = trim($body);
+    $text = rag_json_header($number, $meta, $title) . $body;
+    // Include the service in the signature so the same exception from two
+    // services stays two searchable events, while repeated copies from the
+    // same service (and different pods) share one vector.
+    $signature = (string)($meta['project'] ?? '') . "\n" . $body;
+    $start = strlen($stream);
+    $stream .= $text . "\n\n";
+    $events[] = [
+        'row' => $number,
+        'start' => $start,
+        'end' => $start + strlen($text),
+        'title' => $title,
+        'project' => (string)($meta['project'] ?? ''),
+        'time' => (string)($meta['time'] ?? ''),
+        'message' => $body,
+        'message_sha1' => sha1($body),
+        'embed_key' => sha1($signature),
+    ];
+}
+
+// The Explore export is a top-level array of wrappers:
+//   { line: "<json log object>" | "<plain stack-trace line>",
+//     timestamp: <epoch nanoseconds>, fields: {service_name, ...} }
+// A structured line is one event. Consecutive plain lines belong to one
+// multi-line stack trace and are grouped into a single event. The export is
+// reverse-chronological, so a plain run is reversed to put the exception
+// header first and the oldest frame last.
+function rag_load_json_source(string $path): array
+{
+    $raw = file_get_contents($path);
+    if ($raw === false) {
+        throw new RuntimeException('Cannot open RAG data file.');
+    }
+    if (substr($raw, 0, 3) === "\xEF\xBB\xBF") {
+        $raw = substr($raw, 3);
+    }
+    $rows = json_decode($raw, true);
+    if (!is_array($rows)) {
+        // Also accept one JSON object per line.
+        $rows = [];
+        foreach (preg_split('/\R/', $raw) ?: [] as $line) {
+            $line = trim($line);
+            if ($line === '') {
+                continue;
+            }
+            $object = json_decode($line, true);
+            if (is_array($object)) {
+                $rows[] = $object;
+            }
+        }
+    }
+    if (is_array($rows) && !array_is_list($rows) && isset($rows['line'])) {
+        $rows = [$rows];
+    }
+    if (!is_array($rows) || $rows === []) {
+        throw new RuntimeException('RAG data file is not a JSON array of log records.');
+    }
+
+    $stream = '';
+    $events = [];
+    $eventNumber = 0;
+    $plain = [];
+
+    $flushPlain = static function () use (&$plain, &$stream, &$events, &$eventNumber): void {
+        if ($plain === []) {
+            return;
+        }
+        $chronological = array_reverse($plain);
+        $lines = [];
+        foreach ($chronological as $entry) {
+            $line = rtrim((string)($entry['line'] ?? ''), "\r\n");
+            if ($line !== '') {
+                $lines[] = $line;
+            }
+        }
+        $body = trim(implode("\n", $lines));
+        if ($body === '') {
+            $plain = [];
+            return;
+        }
+        $head = $chronological[0];
+        $fields = is_array($head['fields'] ?? null) ? $head['fields'] : [];
+        $first = '';
+        foreach ($lines as $line) {
+            if (trim($line) !== '') {
+                $first = $line;
+                break;
+            }
+        }
+        $eventNumber++;
+        rag_push_event($stream, $events, $eventNumber, rag_clean_field($first), $body, [
+            'project' => (string)($fields['service_name'] ?? ''),
+            'time' => rag_ns_time($head['timestamp'] ?? 0),
+            'level' => (string)($fields['detected_level'] ?? $fields['level'] ?? ''),
+            'logger' => '',
+            'container' => (string)($fields['container_name'] ?? ''),
+            'namespace' => (string)($fields['namespace'] ?? ''),
+            'pod' => (string)($fields['pod_name'] ?? ''),
+            'trace' => (string)($fields['trace_id'] ?? ''),
+        ]);
+        $plain = [];
+    };
+
+    foreach ($rows as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        $line = (string)($row['line'] ?? '');
+        $inner = json_decode($line, true);
+        if (!is_array($inner)) {
+            if (trim($line) !== '') {
+                // Do not let a run cross a service/pod boundary; a stack trace
+                // belongs to one container.
+                $fields = is_array($row['fields'] ?? null) ? $row['fields'] : [];
+                $firstFields = is_array($plain[0]['fields'] ?? null) ? $plain[0]['fields'] : [];
+                if ($plain !== []
+                    && (string)($firstFields['service_name'] ?? '') !== (string)($fields['service_name'] ?? '')
+                ) {
+                    $flushPlain();
+                }
+                $plain[] = $row;
+            }
+            continue;
+        }
+        $flushPlain();
+
+        $fields = is_array($row['fields'] ?? null) ? $row['fields'] : [];
+        $message = rag_json_line((string)($inner['message'] ?? ($fields['message'] ?? '')));
+        $stack = rag_json_body((string)($inner['stack_trace'] ?? ''));
+        $body = $message;
+        if ($stack !== '') {
+            $body .= ($body !== '' ? "\n" : '') . $stack;
+        }
+        if ($body === '') {
+            $body = '(empty log message)';
+        }
+        $title = $message !== '' ? $message : rag_json_line((string)($inner['logger_name'] ?? 'log event'));
+        $eventNumber++;
+        rag_push_event($stream, $events, $eventNumber, $title, $body, [
+            'project' => (string)($fields['service_name'] ?? ''),
+            'time' => (string)($inner['@timestamp'] ?? rag_ns_time($row['timestamp'] ?? 0)),
+            'level' => (string)($fields['detected_level'] ?? $fields['level'] ?? ''),
+            'logger' => (string)($inner['logger_name'] ?? ''),
+            'container' => (string)($fields['container_name'] ?? ''),
+            'namespace' => (string)($fields['namespace'] ?? ''),
+            'pod' => (string)($fields['pod_name'] ?? ''),
+            'trace' => (string)($fields['trace_id'] ?? ''),
+        ]);
+    }
+    $flushPlain();
+
+    if ($events === []) {
+        throw new RuntimeException('RAG data file has no log rows.');
+    }
+    return [
+        'path' => $path,
+        'kind' => 'json',
+        'bytes' => filesize($path) ?: 0,
+        'rows' => $eventNumber,
+        'records' => count($rows),
+        'stream' => $stream,
+        'events' => $events,
+    ];
+}
+
 function rag_load_source(string $path): array
+{
+    if (!is_file($path) || !is_readable($path)) {
+        throw new RuntimeException('RAG data file is not readable: ' . $path);
+    }
+    return rag_source_kind($path) === 'json'
+        ? rag_load_json_source($path)
+        : rag_load_csv_source($path);
+}
+
+function rag_load_csv_source(string $path): array
 {
     if (!is_file($path) || !is_readable($path)) {
         throw new RuntimeException('RAG data file is not readable: ' . $path);
@@ -250,8 +494,10 @@ function rag_load_source(string $path): array
     }
     return [
         'path' => $path,
+        'kind' => 'csv',
         'bytes' => filesize($path) ?: 0,
         'rows' => $row,
+        'records' => $row,
         'stream' => $stream,
         'events' => $events,
     ];
@@ -387,12 +633,13 @@ function rag_build_structure(array $source, array $rag): array
     foreach ($source['events'] as $event) {
         $text = substr($stream, $event['start'], $event['end'] - $event['start']);
         $length = strlen($text);
+        $eventKey = (string)($event['embed_key'] ?? sha1($event['message']));
         $base = [
             'doc_row' => $event['row'],
             'start_offset' => $event['start'],
             'end_offset' => $event['end'],
-            'message_sha1' => sha1($event['message']),
-            'embed_key' => sha1($event['message']),
+            'message_sha1' => (string)($event['message_sha1'] ?? sha1($event['message'])),
+            'embed_key' => $eventKey,
             'title' => $event['title'],
             'project' => $event['project'],
             'event_time' => $event['time'],
@@ -446,7 +693,11 @@ function rag_build_structure(array $source, array $rag): array
         foreach ($parts as $i => $part) {
             $content = $head . $part;
             $index++;
-            $chunks[] = $base + [
+            $chunk = $base;
+            // Parts of one event need distinct embedding rows: grouping by the
+            // event key alone would hide every part after the first from search.
+            $chunk['embed_key'] = sha1($eventKey . '#' . ($i + 1));
+            $chunk += [
                 'chunk_index' => $index,
                 'part_index' => $i + 1,
                 'parts_total' => $total,
@@ -456,6 +707,7 @@ function rag_build_structure(array $source, array $rag): array
                 'start_cuts_event' => $i > 0 ? 1 : 0,
                 'end_cuts_event' => $i < $total - 1 ? 1 : 0,
             ];
+            $chunks[] = $chunk;
         }
     }
     return $chunks;
@@ -531,7 +783,11 @@ function rag_prepare(PDO $pdo, string $strategy, array $rag): array
 
     $params = $strategy === 'size'
         ? ['chunk_chars' => (int)$rag['size_chars'], 'overlap_chars' => (int)$rag['overlap_chars']]
-        : ['max_chars' => (int)$rag['structure_max_chars'], 'unit' => 'csv_event'];
+        : [
+            'max_chars' => (int)$rag['structure_max_chars'],
+            'unit' => (($source['kind'] ?? 'csv') === 'json' ? 'json_event' : 'csv_event'),
+            'source_kind' => (string)($source['kind'] ?? 'csv'),
+        ];
 
     $pdo->beginTransaction();
     try {
@@ -1122,12 +1378,15 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
     $where = 'c.run_id = ? AND c.embedded = 1';
     $args = [(int)$run['id']];
     if ($strategy === 'structure') {
-        $sql = 'SELECT MIN(c.id) AS id, c.message_sha1, COUNT(*) AS occurrences, ANY_VALUE(e.embedding) AS embedding'
+        // Group by embed_key rather than message_sha1: parts of a long event
+        // have their own keys, so a 26k stack trace stays fully searchable,
+        // while repeated copies of the same event still collapse to one row.
+        $sql = 'SELECT MIN(c.id) AS id, c.embed_key, COUNT(*) AS occurrences, ANY_VALUE(e.embedding) AS embedding'
             . ' FROM rag_chunks c'
             . ' JOIN rag_embeddings e ON e.run_id = c.run_id AND e.embed_key = c.embed_key'
-            . ' WHERE ' . $where . ' GROUP BY c.message_sha1';
+            . ' WHERE ' . $where . ' GROUP BY c.embed_key';
     } else {
-        $sql = 'SELECT c.id, c.message_sha1, 1 AS occurrences, e.embedding AS embedding'
+        $sql = 'SELECT c.id, c.embed_key, 1 AS occurrences, e.embedding AS embedding'
             . ' FROM rag_chunks c'
             . ' JOIN rag_embeddings e ON e.run_id = c.run_id AND e.embed_key = c.embed_key'
             . ' WHERE ' . $where;
@@ -1149,7 +1408,7 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
             'id' => (int)$row['id'],
             'score' => $score,
             'occurrences' => (int)$row['occurrences'],
-            'message_sha1' => (string)$row['message_sha1'],
+            'embed_key' => (string)$row['embed_key'],
         ];
     }
     usort($top, static fn(array $a, array $b): int => $b['score'] <=> $a['score']);

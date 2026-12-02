@@ -216,10 +216,10 @@ generated <?= rag_h($compare['generated_at'] ?? '') ?></p>
 </tr>
 </tbody>
 </table>
-<p class="small muted">End cut = the chunk boundary falls inside a CSV event before that event ends.
-No context = the chunk starts inside an event, so its leading fragment has no title/project/timestamp header.
-Mid-word = the boundary splits a word. Structure chunks repeat the header if an oversized event is split (none in this dataset).
-Embedding vectors are deduplicated per run: the structure index stores one vector per distinct message (179) and reuses it across all 27,766 event chunks.</p>
+<p class="small muted">End cut = the chunk boundary falls inside an event before that event ends.
+No context = the chunk starts inside an event, so its leading fragment has no title/service/timestamp header.
+Mid-word = the boundary splits a word. Structure chunks repeat the header if an oversized event is split.
+Embedding vectors are deduplicated per run: the structure index stores one vector per distinct event signature (and per part when an event is split) and reuses it across all matching event chunks.</p>
 </div>
 
 <h2>Sample chunks</h2>

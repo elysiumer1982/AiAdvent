@@ -106,7 +106,7 @@ return [
     // is OpenAI-compatible; text-embedding-3-small is 1536 dimensions.
     'rag' => [
         'token' => 'CHANGE_ME_RAG_TOKEN',
-        'data_path' => __DIR__ . '/data/Discover_2026-December-01_34.csv',
+        'data_path' => __DIR__ . '/data/Explore-logs-2026-12-02_12_56_53.json',
         'embedding_url' => 'https://opencode.ai/inference/go/openai/v1/embeddings',
         // Must be a model the host's gateway can reach. text-embedding-3-small
         // works locally but can fail from some hosts with
