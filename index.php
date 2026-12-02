@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/mcp.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/weather.php';
+require_once __DIR__ . '/rag.php';
 
 // Chat with an AI (OpenCode Go, OpenAI-compatible chat completions).
 // Users, tasks, messages and checkpoints live in MySQL (see config.php for the connection).
@@ -2667,6 +2668,47 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             if ($taskBlock !== '') {
                 $system .= "\n\n" . $taskBlock;
             }
+
+            // Retrieval runs before the model call so the answer sees the passages
+            // that match this turn. Follow-ups are often too short to embed alone
+            // ("why?"), so a short prompt borrows the previous user message as
+            // query context. A failure here never blocks the chat.
+            $retrievalQuery = $prompt;
+            if (text_length($retrievalQuery) < 40) {
+                for ($i = count($history) - 1; $i >= 0; $i--) {
+                    if (($history[$i]['role'] ?? '') !== 'user') {
+                        continue;
+                    }
+                    $previous = trim((string)($history[$i]['content'] ?? ''));
+                    if ($previous !== '') {
+                        $retrievalQuery = text_cut($previous, 300) . "\n" . $retrievalQuery;
+                    }
+                    break;
+                }
+            }
+            $retrieval = [
+                'enabled' => false,
+                'strategy' => '',
+                'results' => 0,
+                'chars' => 0,
+                'block' => '',
+                'error' => null,
+                'skipped' => 'disabled',
+            ];
+            if (is_array($cfg['rag'] ?? null) && !empty($cfg['rag']['retrieval_enabled'])) {
+                try {
+                    $pdo = rag_ensure_db($pdo, $cfg);
+                    $retrieval = rag_context_block($pdo, $cfg, $retrievalQuery);
+                } catch (Throwable $e) {
+                    $retrieval['error'] = $e->getMessage();
+                    error_log('RAG retrieval failed: ' . $e->getMessage());
+                }
+            }
+            $retrievalBlock = (string)($retrieval['block'] ?? '');
+            if ($retrievalBlock !== '') {
+                $system .= "\n\n" . $retrievalBlock;
+            }
+
             $apiMessages = [['role' => 'system', 'content' => $system]];
             $apiMessages = array_merge($apiMessages, $shortTerm);
             $contextMessages = count($shortTerm);
@@ -2678,12 +2720,23 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $taskTokens = $taskBlock !== '' ? estimate_tokens($taskBlock) : 0;
             $longTermTokens = estimate_tokens($longTermBlock);
             $invariantTokens = $invariantBlock !== '' ? estimate_tokens($invariantBlock) : 0;
+            $retrievalTokens = $retrievalBlock !== '' ? estimate_tokens($retrievalBlock) : 0;
+            $retrievalStatus = $retrievalBlock !== ''
+                ? 'included'
+                : ((string)($retrieval['error'] ?? '') !== ''
+                    ? 'error: ' . text_cut((string)$retrieval['error'], 160)
+                    : (string)($retrieval['skipped'] ?? 'none'));
             $memory = [
                 'short_term' => $shortTermTokens,
                 'task' => $taskTokens,
                 'long_term' => $longTermTokens,
                 'invariant' => $invariantTokens,
-                'total' => $shortTermTokens + $taskTokens + $longTermTokens + $invariantTokens,
+                'retrieval' => $retrievalTokens,
+                'retrieval_results' => (int)($retrieval['results'] ?? 0),
+                'retrieval_chars' => $retrievalBlock !== '' ? text_length($retrievalBlock) : 0,
+                'retrieval_strategy' => (string)($retrieval['strategy'] ?? ''),
+                'retrieval_status' => $retrievalStatus,
+                'total' => $shortTermTokens + $taskTokens + $longTermTokens + $invariantTokens + $retrievalTokens,
                 'task_included' => $taskBlock !== '',
                 'task_reason' => $taskReason,
                 'task_chars' => $summary !== '' ? text_length($summary) : 0,
@@ -3190,11 +3243,16 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php if (($message['role'] ?? '') === 'assistant' && is_array($message['memory'] ?? null)): ?>
 <?php $mem = $message['memory']; ?>
 <div class="mem-usage" role="note">
-<strong>Memory tokens:</strong> short-term <?= (int)($mem['short_term'] ?? 0) ?> · current task <?= (int)($mem['task'] ?? 0) ?> · long-term <?= (int)($mem['long_term'] ?? 0) ?> · invariants <?= (int)($mem['invariant'] ?? 0) ?> · total <?= (int)($mem['total'] ?? 0) ?> (est.)
+<strong>Memory tokens:</strong> short-term <?= (int)($mem['short_term'] ?? 0) ?> · current task <?= (int)($mem['task'] ?? 0) ?> · long-term <?= (int)($mem['long_term'] ?? 0) ?> · invariants <?= (int)($mem['invariant'] ?? 0) ?> · retrieved <?= (int)($mem['retrieval'] ?? 0) ?> · total <?= (int)($mem['total'] ?? 0) ?> (est.)
 <?php if (empty($mem['task_included'])): ?>
 <span class="mem-note">Current task memory omitted — <?= h((string)($mem['task_reason'] ?? 'not related')) ?>.</span>
 <?php else: ?>
 <span class="mem-note">Current task memory included — <?= h((string)($mem['task_reason'] ?? '')) ?>.</span>
+<?php endif; ?>
+<?php if ((int)($mem['retrieval_results'] ?? 0) > 0): ?>
+<span class="mem-note">Retrieved context: <?= (int)$mem['retrieval_results'] ?> passage<?= (int)$mem['retrieval_results'] === 1 ? '' : 's' ?>, <?= (int)($mem['retrieval_chars'] ?? 0) ?> chars from the <?= h((string)($mem['retrieval_strategy'] ?? 'event')) ?> index.</span>
+<?php elseif (($mem['retrieval_status'] ?? '') !== '' && ($mem['retrieval_status'] ?? '') !== 'disabled'): ?>
+<span class="mem-note">No retrieved context (<?= h((string)$mem['retrieval_status']) ?>).</span>
 <?php endif; ?>
 </div>
 <?php endif; ?>
@@ -3271,6 +3329,7 @@ not verified<?= !empty($inv['error']) ? ' (' . h(text_cut((string)$inv['error'],
 <dt>Current task</dt><dd><?= (int)($statMemory['task'] ?? 0) ?><?= empty($statMemory['task_included']) ? ' (omitted)' : ' (included)' ?></dd>
 <dt>Long-term</dt><dd><?= (int)($statMemory['long_term'] ?? 0) ?></dd>
 <dt>Invariants</dt><dd><?= (int)($statMemory['invariant'] ?? 0) ?></dd>
+<dt>Retrieved</dt><dd><?= (int)($statMemory['retrieval'] ?? 0) ?> tokens<?= (int)($statMemory['retrieval_results'] ?? 0) > 0 ? ' · ' . (int)$statMemory['retrieval_results'] . ' passage' . ((int)$statMemory['retrieval_results'] === 1 ? '' : 's') : '' ?></dd>
 <dt>Invariant audits</dt><dd><?= (int)($stats['invariant_checks'] ?? 0) ?> · <?= (int)($stats['invariant_violations'] ?? 0) ?> violations</dd>
 <?php if (($stats['invariant_seconds'] ?? 0) > 0): ?>
 <dt>Invariant time</dt><dd><?= number_format((float)$stats['invariant_seconds'], 2) ?> s</dd>

@@ -139,6 +139,16 @@ try {
             rag_json(['ok' => true, 'probe' => rag_embed_probe($rag, (string)$cfg['key'], $model, $url, $texts, $extra)]);
             break;
 
+        case 'context':
+            // Exercise the exact block the chat prompt gets, without a model call.
+            $q = trim((string)($_GET['q'] ?? $_POST['q'] ?? ''));
+            if ($q === '') {
+                throw new RuntimeException('q is required.');
+            }
+            $pdo = rag_ensure_db($pdo, $cfg);
+            rag_json(['ok' => true, 'context' => rag_context_block($pdo, $cfg, $q)]);
+            break;
+
         case 'bounds':
             if ($strategy === '') {
                 throw new RuntimeException('strategy is required.');

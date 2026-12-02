@@ -124,6 +124,19 @@ return [
         // Structure strategy: one chunk per CSV event; split longer events at
         // whitespace and repeat the metadata header.
         'structure_max_chars' => 6000,
+        // Chat retrieval: before each model call, embed the user question,
+        // search the selected index, and add the best passages to the system
+        // prompt. A passage is kept when its cosine score is high or when it
+        // shares a content word with the question (this embedding model gives
+        // even unrelated text a fairly high baseline score).
+        'retrieval_enabled' => true,
+        'retrieval_strategy' => 'structure',
+        'retrieval_k' => 5,
+        'retrieval_min_score' => 0.45,
+        'retrieval_strong_score' => 0.62,
+        'retrieval_chunk_chars' => 1200,
+        'retrieval_max_chars' => 4500,
+        'retrieval_timeout' => 45,
     ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [
