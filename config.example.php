@@ -124,16 +124,29 @@ return [
         // Structure strategy: one chunk per CSV event; split longer events at
         // whitespace and repeat the metadata header.
         'structure_max_chars' => 6000,
-        // Chat retrieval: before each model call, embed the user question,
-        // search the selected index, and add the best passages to the system
-        // prompt. A passage is kept when its cosine score is high or when it
-        // shares a content word with the question (this embedding model gives
-        // even unrelated text a fairly high baseline score).
+        // Chat retrieval: embed the question, retrieve a wider candidate set,
+        // then run a second-stage heuristic reranker. mode=hybrid merges vector
+        // and MySQL full-text candidates; mode=rewrite adds an LLM query rewrite.
+        // The 10-question benchmark favored the size index with hybrid search:
+        // 10/10 marker hits, 15 junk chunks and 44k context chars.
         'retrieval_enabled' => true,
-        'retrieval_strategy' => 'structure',
+        'retrieval_strategy' => 'size',
         'retrieval_k' => 5,
+        'retrieval_candidates' => 20,
+        'retrieval_mode' => 'hybrid',
         'retrieval_min_score' => 0.45,
+        'retrieval_min_vector_score' => 0.35,
         'retrieval_strong_score' => 0.62,
+        'retrieval_rrf_k' => 60,
+        'retrieval_vector_weight' => 0.55,
+        'retrieval_coverage_weight' => 0.25,
+        'retrieval_lexical_weight' => 0.10,
+        'retrieval_exact_weight' => 0.10,
+        'retrieval_lexical_limit' => 20,
+        'retrieval_rewrite' => false,
+        'retrieval_rewrite_url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'retrieval_rewrite_model' => 'glm-5.3-flash',
+        'retrieval_rewrite_timeout' => 30,
         'retrieval_chunk_chars' => 1200,
         'retrieval_max_chars' => 4500,
         'retrieval_timeout' => 45,

@@ -40,8 +40,21 @@ function rag_config(array $cfg): array
         'retrieval_enabled' => false,
         'retrieval_strategy' => 'structure',
         'retrieval_k' => 5,
+        'retrieval_candidates' => 20,
+        'retrieval_mode' => 'hybrid',
         'retrieval_min_score' => 0.45,
+        'retrieval_min_vector_score' => 0.35,
         'retrieval_strong_score' => 0.62,
+        'retrieval_rrf_k' => 60,
+        'retrieval_vector_weight' => 0.55,
+        'retrieval_coverage_weight' => 0.25,
+        'retrieval_lexical_weight' => 0.10,
+        'retrieval_exact_weight' => 0.10,
+        'retrieval_lexical_limit' => 20,
+        'retrieval_rewrite' => false,
+        'retrieval_rewrite_url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'retrieval_rewrite_model' => 'glm-5.3-flash',
+        'retrieval_rewrite_timeout' => 30,
         'retrieval_chunk_chars' => 1200,
         'retrieval_max_chars' => 4500,
         'retrieval_timeout' => 45,
@@ -175,6 +188,32 @@ function rag_db(PDO $pdo): void
             . ' ADD KEY rag_chunks_embed (run_id, embed_key)'
         );
     }
+
+    // Lexical retrieval uses MySQL full-text search. Add the index once; if the
+    // host does not support InnoDB full-text, rag_lexical_search() falls back to
+    // an in-PHP term scan instead of failing the whole request.
+    try {
+        if (!rag_has_fulltext($pdo)) {
+            $pdo->exec('ALTER TABLE rag_chunks ADD FULLTEXT KEY rag_chunks_content_ft (content)');
+        }
+    } catch (Throwable $e) {
+        // Fallback path handles this; do not break status/prepare/search.
+    }
+}
+
+function rag_has_fulltext(PDO $pdo): bool
+{
+    try {
+        $stmt = $pdo->query('SHOW INDEX FROM rag_chunks');
+        foreach ($stmt->fetchAll() as $row) {
+            if ((string)($row['Key_name'] ?? '') === 'rag_chunks_content_ft') {
+                return true;
+            }
+        }
+    } catch (Throwable $e) {
+        return false;
+    }
+    return false;
 }
 
 function rag_source_path(array $rag): string
@@ -1359,8 +1398,25 @@ function rag_reset(PDO $pdo, string $strategy = ''): int
     return count($runs);
 }
 
-function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key, int $k = 5, ?array $cfg = null, int $embedTimeout = 180): array
+function rag_query_vector(string $query, array $rag, string $key, int $embedTimeout = 180): array
 {
+    $embedded = rag_embed_texts([$query], $rag, $key, $embedTimeout);
+    return rag_normalize($embedded['vectors'][0]);
+}
+
+// Vector candidates before the second-stage filter. Returns more rows than the
+// final context so the reranker has something to choose from.
+function rag_vector_search(
+    PDO $pdo,
+    array $run,
+    string $query,
+    array $rag,
+    string $key,
+    int $limit,
+    ?array $cfg = null,
+    int $embedTimeout = 180,
+    ?array $queryVector = null
+): array {
     $query = trim($query);
     if ($query === '') {
         throw new RuntimeException('Search query is empty.');
@@ -1368,11 +1424,13 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
     if ((string)$run['status'] !== 'ready') {
         throw new RuntimeException('That index is not ready yet (status: ' . $run['status'] . ').');
     }
-    $k = max(1, min(20, $k));
+    $limit = max(1, min(100, $limit));
     $strategy = (string)$run['strategy'];
-
-    $embedded = rag_embed_texts([$query], $rag, $key, $embedTimeout);
-    $queryVector = rag_normalize($embedded['vectors'][0]);
+    if ($queryVector === null) {
+        $queryVector = rag_query_vector($query, $rag, $key, $embedTimeout);
+    } else {
+        $queryVector = rag_normalize($queryVector);
+    }
     $pdo = rag_ensure_db($pdo, $cfg);
 
     $where = 'c.run_id = ? AND c.embedded = 1';
@@ -1406,15 +1464,15 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
         }
         $top[] = [
             'id' => (int)$row['id'],
-            'score' => $score,
+            'vector_score' => $score,
             'occurrences' => (int)$row['occurrences'],
             'embed_key' => (string)$row['embed_key'],
         ];
     }
-    usort($top, static fn(array $a, array $b): int => $b['score'] <=> $a['score']);
-    $top = array_slice($top, 0, $k);
+    usort($top, static fn(array $a, array $b): int => $b['vector_score'] <=> $a['vector_score']);
+    $top = array_slice($top, 0, $limit);
     if ($top === []) {
-        return ['query' => $query, 'strategy' => $strategy, 'results' => []];
+        return ['query' => $query, 'strategy' => $strategy, 'query_vector' => $queryVector, 'results' => []];
     }
 
     $ids = array_map(static fn(array $row): int => $row['id'], $top);
@@ -1431,13 +1489,16 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
     }
 
     $results = [];
-    foreach ($top as $item) {
+    foreach ($top as $rank => $item) {
         $row = $byId[$item['id']] ?? null;
         if ($row === null) {
             continue;
         }
         $results[] = [
-            'score' => round($item['score'], 4),
+            'id' => $item['id'],
+            'embed_key' => $item['embed_key'],
+            'vector_score' => round($item['vector_score'], 4),
+            'vector_rank' => $rank + 1,
             'occurrences' => $item['occurrences'],
             'chunk_index' => (int)$row['chunk_index'],
             'doc_row' => $row['doc_row'] === null ? null : (int)$row['doc_row'],
@@ -1453,7 +1514,510 @@ function rag_search(PDO $pdo, array $run, string $query, array $rag, string $key
     return [
         'query' => $query,
         'strategy' => $strategy,
+        'query_vector' => $queryVector,
         'results' => $results,
+    ];
+}
+
+// Identifier-like fragments that deserve an exact substring match. Embeddings
+// are weak on random trace IDs, base64 fingerprints, version strings and long
+// logger names, so these tokens also go through INSTR().
+function rag_exact_terms(string $query): array
+{
+    $terms = [];
+    $text = trim($query);
+    if ($text === '') {
+        return [];
+    }
+    if (preg_match_all('/["\']([^"\']{2,})["\']/u', $text, $m)) {
+        foreach ($m[1] as $term) {
+            $term = trim($term);
+            if ($term !== '') {
+                $terms[$term] = $term;
+            }
+        }
+    }
+    if (preg_match_all('/[A-Za-z0-9][A-Za-z0-9_\.\/:@+\-]{1,}/u', $text, $m)) {
+        foreach ($m[0] as $token) {
+            $token = rtrim($token, '.,;:!?)]}\'"');
+            $len = function_exists('mb_strlen') ? mb_strlen($token, 'UTF-8') : strlen($token);
+            if ($len < 2) {
+                continue;
+            }
+            $codeLike = preg_match('/\d/', $token) === 1
+                || preg_match('/[_\.\/:@+\-]/', $token) === 1
+                || $len >= 14;
+            if ($codeLike) {
+                $terms[$token] = $token;
+            }
+        }
+    }
+    if (preg_match_all('/\b\d{2,}\b/u', $text, $m)) {
+        foreach ($m[0] as $token) {
+            $terms[$token] = $token;
+        }
+    }
+    return array_values(array_slice($terms, 0, 8, true));
+}
+
+// Strong exact terms are identifiers where a substring match is more reliable
+// than an embedding: random IDs, fingerprints, counts, timestamps and version
+// strings. Plain hyphenated words stay lexical-only so they do not collapse the
+// candidate set to every row that mentions the same service name.
+function rag_exact_strong_terms(array $terms): array
+{
+    $out = [];
+    foreach ($terms as $term) {
+        $term = (string)$term;
+        if ($term === '') {
+            continue;
+        }
+        $len = function_exists('mb_strlen') ? mb_strlen($term, 'UTF-8') : strlen($term);
+        $hasDigit = preg_match('/\d/', $term) === 1;
+        $hasIdChar = preg_match('#[/+=@]#', $term) === 1;
+        if ($hasDigit || $hasIdChar || $len >= 14) {
+            $out[$term] = $term;
+        }
+    }
+    return array_values($out);
+}
+
+function rag_term_coverage(string $content, array $terms): float
+{
+    if ($terms === []) {
+        return 0.0;
+    }
+    $lower = function_exists('mb_strtolower') ? mb_strtolower($content, 'UTF-8') : strtolower($content);
+    $hit = 0;
+    foreach ($terms as $term) {
+        if ($term !== '' && strpos($lower, $term) !== false) {
+            $hit++;
+        }
+    }
+    return $hit / count($terms);
+}
+
+// Lexical retrieval: MySQL full-text (BM25-style) plus exact substring hits for
+// identifiers, codes and version strings. Duplicate structure events are
+// collapsed by embed_key after scoring.
+function rag_lexical_search(PDO $pdo, array $run, string $query, array $rag, int $limit = 20): array
+{
+    $query = trim($query);
+    if ($query === '') {
+        return [];
+    }
+    $limit = max(1, min(100, $limit));
+    $fetchLimit = max(40, min(800, $limit * 16));
+    $runId = (int)$run['id'];
+    $exactTerms = rag_exact_terms($query);
+    $queryTerms = rag_retrieval_stems($query);
+    $rows = [];
+
+    $baseSelect = 'SELECT c.id, c.embed_key, c.chunk_index, c.doc_row, c.content, c.title,'
+        . ' c.project, c.event_time, c.has_context, c.start_cuts_event, c.end_cuts_event, c.cuts_word';
+
+    if (rag_has_fulltext($pdo)) {
+        try {
+            $sql = 'SELECT MIN(c.id) AS id, c.embed_key, MIN(c.chunk_index) AS chunk_index,'
+                . ' MIN(c.doc_row) AS doc_row, MIN(c.content) AS content, MIN(c.title) AS title,'
+                . ' MIN(c.project) AS project, MIN(c.event_time) AS event_time,'
+                . ' MIN(c.has_context) AS has_context, MIN(c.start_cuts_event) AS start_cuts_event,'
+                . ' MIN(c.end_cuts_event) AS end_cuts_event, MIN(c.cuts_word) AS cuts_word,'
+                . ' MAX(MATCH(c.content) AGAINST (? IN NATURAL LANGUAGE MODE)) AS bm25'
+                . ' FROM rag_chunks c WHERE c.run_id = ?'
+                . ' AND MATCH(c.content) AGAINST (? IN NATURAL LANGUAGE MODE)'
+                . ' GROUP BY c.embed_key ORDER BY bm25 DESC LIMIT ' . $fetchLimit;
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$query, $runId, $query]);
+            foreach ($stmt->fetchAll() as $row) {
+                $row['bm25'] = (float)($row['bm25'] ?? 0);
+                $rows[] = $row;
+            }
+        } catch (Throwable $e) {
+            // Fall through to the exact/term scan below.
+        }
+    }
+
+    if ($exactTerms !== []) {
+        try {
+            $conds = [];
+            $args = [$exactTerms[0], $runId];
+            foreach ($exactTerms as $term) {
+                $conds[] = 'INSTR(c.content, ?) > 0';
+                $args[] = $term;
+            }
+            $sql = 'SELECT MIN(c.id) AS id, c.embed_key, MIN(c.chunk_index) AS chunk_index,'
+                . ' MIN(c.doc_row) AS doc_row,'
+                . ' MAX(CASE WHEN INSTR(c.content, ?) > 0 THEN c.content ELSE \'\' END) AS content,'
+                . ' MIN(c.title) AS title, MIN(c.project) AS project, MIN(c.event_time) AS event_time,'
+                . ' MIN(c.has_context) AS has_context, MIN(c.start_cuts_event) AS start_cuts_event,'
+                . ' MIN(c.end_cuts_event) AS end_cuts_event, MIN(c.cuts_word) AS cuts_word, 0 AS bm25'
+                . ' FROM rag_chunks c WHERE c.run_id = ? AND (' . implode(' OR ', $conds) . ')'
+                . ' GROUP BY c.embed_key LIMIT ' . $fetchLimit;
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($args);
+            foreach ($stmt->fetchAll() as $row) {
+                $row['bm25'] = 0.0;
+                $rows[] = $row;
+            }
+        } catch (Throwable $e) {
+            // The fallback below still works.
+        }
+    }
+
+    // Last-resort scan for hosts where full-text is unavailable. It is only
+    // used when the two SQL paths returned nothing.
+    if ($rows === []) {
+        try {
+            $stmt = $pdo->prepare($baseSelect . ', 0 AS bm25 FROM rag_chunks c WHERE c.run_id = ? LIMIT 5000');
+            $stmt->execute([$runId]);
+            $rows = $stmt->fetchAll();
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+
+    $byKey = [];
+    foreach ($rows as $row) {
+        $key = (string)($row['embed_key'] ?? '');
+        if ($key === '') {
+            $key = 'id:' . (string)($row['id'] ?? '');
+        }
+        $content = (string)($row['content'] ?? '');
+        $lower = function_exists('mb_strtolower') ? mb_strtolower($content, 'UTF-8') : strtolower($content);
+        $exactHits = 0;
+        foreach ($exactTerms as $term) {
+            if ($term !== '' && strpos($lower, strtolower($term)) !== false) {
+                $exactHits++;
+            }
+        }
+        $coverage = rag_term_coverage($content, $queryTerms);
+        $bm25 = (float)($row['bm25'] ?? 0);
+        $score = $bm25 + 2.0 * $exactHits + 0.5 * $coverage;
+        if ($score <= 0) {
+            continue;
+        }
+        $candidate = [
+            'id' => (int)($row['id'] ?? 0),
+            'embed_key' => (string)($row['embed_key'] ?? ''),
+            'lexical_score' => $score,
+            'bm25' => $bm25,
+            'exact_hits' => $exactHits,
+            'coverage' => $coverage,
+            'occurrences' => 1,
+            'chunk_index' => (int)($row['chunk_index'] ?? 0),
+            'doc_row' => $row['doc_row'] === null ? null : (int)$row['doc_row'],
+            'title' => (string)($row['title'] ?? ''),
+            'project' => (string)($row['project'] ?? ''),
+            'event_time' => (string)($row['event_time'] ?? ''),
+            'has_context' => (int)($row['has_context'] ?? 1) === 1,
+            'cuts_event' => (int)($row['start_cuts_event'] ?? 0) === 1 || (int)($row['end_cuts_event'] ?? 0) === 1,
+            'cuts_word' => (int)($row['cuts_word'] ?? 0) === 1,
+            'content' => $content,
+            'sources' => ['lexical'],
+        ];
+        if (!isset($byKey[$key]) || $candidate['lexical_score'] > $byKey[$key]['lexical_score']) {
+            $byKey[$key] = $candidate;
+        }
+    }
+
+    $out = array_values($byKey);
+    usort($out, static fn(array $a, array $b): int => $b['lexical_score'] <=> $a['lexical_score']);
+    $out = array_slice($out, 0, $limit);
+    foreach ($out as $i => &$row) {
+        $row['lexical_rank'] = $i + 1;
+    }
+    unset($row);
+    return $out;
+}
+
+// Second stage: merge vector and lexical candidates, score query coverage and
+// exact identifier hits, then drop weak rows before the final top-K.
+function rag_merge_rerank(
+    array $vectorResults,
+    array $lexicalResults,
+    string $query,
+    array $rag,
+    int $k,
+    string $mode
+): array {
+    $map = [];
+    foreach ($vectorResults as $i => $row) {
+        $key = (string)($row['embed_key'] ?? ('id:' . (string)($row['id'] ?? $i)));
+        $row['vector_score'] = (float)($row['vector_score'] ?? 0);
+        $row['vector_rank'] = $i + 1;
+        $row['lexical_score'] = 0.0;
+        $row['lexical_rank'] = null;
+        $row['sources'] = ['vector'];
+        $map[$key] = $row;
+    }
+    foreach ($lexicalResults as $i => $row) {
+        $key = (string)($row['embed_key'] ?? ('id:' . (string)($row['id'] ?? $i)));
+        if (!isset($map[$key])) {
+            $row['vector_score'] = 0.0;
+            $row['vector_rank'] = null;
+            $row['sources'] = ['lexical'];
+            $map[$key] = $row;
+        } else {
+            $map[$key]['lexical_score'] = max((float)($map[$key]['lexical_score'] ?? 0), (float)($row['lexical_score'] ?? 0));
+            $map[$key]['lexical_rank'] = $row['lexical_rank'] ?? null;
+            $map[$key]['bm25'] = max((float)($map[$key]['bm25'] ?? 0), (float)($row['bm25'] ?? 0));
+            $map[$key]['exact_hits'] = max((int)($map[$key]['exact_hits'] ?? 0), (int)($row['exact_hits'] ?? 0));
+            $map[$key]['sources'][] = 'lexical';
+        }
+    }
+
+    $queryTerms = rag_retrieval_stems($query);
+    $exactTerms = rag_exact_terms($query);
+    $exactTotal = count($exactTerms);
+    $strongTerms = rag_exact_strong_terms($exactTerms);
+    $strongTotal = count($strongTerms);
+    $maxLexical = 0.0;
+    foreach ($map as $row) {
+        $maxLexical = max($maxLexical, (float)($row['lexical_score'] ?? 0));
+    }
+
+    $wv = (float)($rag['retrieval_vector_weight'] ?? 0.55);
+    $wc = (float)($rag['retrieval_coverage_weight'] ?? 0.25);
+    $wl = (float)($rag['retrieval_lexical_weight'] ?? 0.10);
+    $we = (float)($rag['retrieval_exact_weight'] ?? 0.10);
+    $minScore = (float)($rag['retrieval_min_score'] ?? 0.45);
+    $minVector = (float)($rag['retrieval_min_vector_score'] ?? 0.35);
+    $strongScore = max($minScore, (float)($rag['retrieval_strong_score'] ?? 0.62));
+
+    $scored = [];
+    foreach ($map as $row) {
+        $content = (string)($row['content'] ?? '');
+        $coverage = rag_term_coverage($content, $queryTerms);
+        $lower = function_exists('mb_strtolower') ? mb_strtolower($content, 'UTF-8') : strtolower($content);
+        $exactHits = 0;
+        foreach ($exactTerms as $term) {
+            if ($term !== '' && strpos($lower, strtolower($term)) !== false) {
+                $exactHits++;
+            }
+        }
+        $strongHits = 0;
+        foreach ($strongTerms as $term) {
+            if ($term !== '' && strpos($lower, strtolower($term)) !== false) {
+                $strongHits++;
+            }
+        }
+        $exactNorm = $exactTotal > 0 ? $exactHits / $exactTotal : 0.0;
+        $vectorScore = max(0.0, min(1.0, (float)($row['vector_score'] ?? 0)));
+        $lexicalScore = (float)($row['lexical_score'] ?? 0);
+        $lexicalNorm = $maxLexical > 0 ? max(0.0, min(1.0, $lexicalScore / $maxLexical)) : 0.0;
+        $rerank = $wv * $vectorScore + $wc * $coverage + $wl * $lexicalNorm + $we * $exactNorm;
+        if ($exactHits > 0) {
+            $rerank += min(0.15, 0.05 * $exactHits);
+        }
+        $rerank = min(1.0, $rerank);
+
+        $row['coverage'] = round($coverage, 4);
+        $row['exact_hits'] = $exactHits;
+        $row['exact_total'] = $exactTotal;
+        $row['strong_exact_hits'] = $strongHits;
+        $row['strong_exact_total'] = $strongTotal;
+        $row['vector_score'] = round($vectorScore, 4);
+        $row['lexical_score'] = round($lexicalScore, 4);
+        $row['score'] = round($rerank, 4);
+        $row['sources'] = array_values(array_unique($row['sources'] ?? []));
+
+        if ($mode === 'vector') {
+            $scored[] = $row;
+            continue;
+        }
+
+        $keep = false;
+        if ($exactHits > 0) {
+            $keep = true;
+        } elseif ($vectorScore >= $minVector) {
+            $keep = true;
+        } elseif ($lexicalScore > 0 && $coverage >= 0.34) {
+            $keep = true;
+        }
+        if ($keep && $rerank < $minScore && $exactHits === 0 && $vectorScore < $strongScore) {
+            $keep = false;
+        }
+        if ($coverage <= 0 && $exactHits === 0 && $vectorScore < $strongScore) {
+            $keep = false;
+        }
+        if ($keep) {
+            $scored[] = $row;
+        }
+    }
+
+    // An identifier query should not be diluted by semantically similar rows:
+    // when a strong exact term is present, keep only rows that actually contain
+    // it. This is the second-stage relevance filter for trace IDs, fingerprints,
+    // counts and version strings.
+    $hasStrongHit = false;
+    foreach ($scored as $row) {
+        if ((int)($row['strong_exact_hits'] ?? 0) > 0) {
+            $hasStrongHit = true;
+            break;
+        }
+    }
+    if ($mode !== 'vector' && $hasStrongHit) {
+        $scored = array_values(array_filter(
+            $scored,
+            static fn(array $row): bool => (int)($row['strong_exact_hits'] ?? 0) > 0
+        ));
+    }
+
+    usort($scored, static function (array $a, array $b) use ($mode): int {
+        if ($mode === 'vector') {
+            return $b['vector_score'] <=> $a['vector_score'];
+        }
+        $ae = (int)($a['strong_exact_hits'] ?? 0) > 0 ? 1 : 0;
+        $be = (int)($b['strong_exact_hits'] ?? 0) > 0 ? 1 : 0;
+        if ($ae !== $be) {
+            return $be <=> $ae;
+        }
+        return ($b['score'] <=> $a['score']) ?: ($b['vector_score'] <=> $a['vector_score']);
+    });
+    return array_slice($scored, 0, $k);
+}
+
+// Query rewrite: the chat model turns a conversational question into a compact
+// search query while preserving exact identifiers.
+function rag_rewrite_query(string $query, array $rag, string $key, int $timeout = 30): array
+{
+    $query = trim($query);
+    if ($query === '' || $key === '') {
+        return ['ok' => false, 'query' => $query, 'error' => 'empty query or key', 'usage' => []];
+    }
+    $url = (string)($rag['retrieval_rewrite_url'] ?? '');
+    $model = (string)($rag['retrieval_rewrite_model'] ?? '');
+    if ($url === '' || $model === '') {
+        return ['ok' => false, 'query' => $query, 'error' => 'rewrite is not configured', 'usage' => []];
+    }
+    $request = [
+        'model' => $model,
+        'messages' => [
+            [
+                'role' => 'system',
+                'content' => 'You rewrite a user question into a concise search query for an application event-log index. '
+                    . 'Preserve exact identifiers, logger/class names, endpoint paths, error codes, version numbers, '
+                    . 'usernames, hostnames, counts and timestamps verbatim. Keep separate words separate; never '
+                    . 'concatenate them (write "trace ID", not "traceId"). Remove conversational filler. '
+                    . 'Do not answer the question. Return only the search query on one line.',
+            ],
+            ['role' => 'user', 'content' => $query],
+        ],
+        'temperature' => 0,
+        'max_tokens' => 120,
+    ];
+    $payload = json_encode($request, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($payload === false) {
+        return ['ok' => false, 'query' => $query, 'error' => 'encode failed', 'usage' => []];
+    }
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $payload,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT => max(10, $timeout),
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Accept: application/json',
+            'Authorization: Bearer ' . $key,
+            'User-Agent: ai-rag-rewriter/1.0',
+            'x-opencode-session: rag-rewrite-' . bin2hex(random_bytes(8)),
+        ],
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $error = curl_error($ch);
+    curl_close($ch);
+    if (!is_string($body) || $status < 200 || $status >= 300) {
+        return ['ok' => false, 'query' => $query, 'error' => 'HTTP ' . $status . ' ' . $error, 'usage' => []];
+    }
+    $data = json_decode($body, true);
+    $content = is_array($data) ? ($data['choices'][0]['message']['content'] ?? '') : '';
+    if (!is_string($content) || trim($content) === '') {
+        return ['ok' => false, 'query' => $query, 'error' => 'empty rewrite', 'usage' => []];
+    }
+    $rewritten = trim($content);
+    $rewritten = trim($rewritten, " \t\n\r\0\x0B\"'`");
+    $rewritten = preg_replace('/^(search\s+query|query|rewritten\s+query)\s*:\s*/i', '', $rewritten) ?? $rewritten;
+    $rewritten = trim($rewritten);
+    if ($rewritten === '') {
+        return ['ok' => false, 'query' => $query, 'error' => 'empty rewrite', 'usage' => []];
+    }
+    return [
+        'ok' => true,
+        'query' => $rewritten,
+        'error' => '',
+        'usage' => is_array($data['usage'] ?? null) ? $data['usage'] : [],
+    ];
+}
+
+function rag_search(
+    PDO $pdo,
+    array $run,
+    string $query,
+    array $rag,
+    string $key,
+    int $k = 5,
+    ?array $cfg = null,
+    int $embedTimeout = 180,
+    array $opts = []
+): array {
+    $query = trim($query);
+    if ($query === '') {
+        throw new RuntimeException('Search query is empty.');
+    }
+    if ((string)$run['status'] !== 'ready') {
+        throw new RuntimeException('That index is not ready yet (status: ' . $run['status'] . ').');
+    }
+    $k = max(1, min(20, $k));
+    $strategy = (string)$run['strategy'];
+    $mode = strtolower((string)($opts['mode'] ?? $rag['retrieval_mode'] ?? 'hybrid'));
+    if (!in_array($mode, ['vector', 'filter', 'hybrid', 'rewrite'], true)) {
+        $mode = 'hybrid';
+    }
+    $candidates = max($k, min(100, (int)($opts['candidates'] ?? $rag['retrieval_candidates'] ?? 20)));
+
+    $searchQuery = $query;
+    $rewrite = null;
+    if ($mode === 'rewrite') {
+        if (!empty($opts['rewritten_query'])) {
+            $searchQuery = (string)$opts['rewritten_query'];
+        } else {
+            $rewrite = rag_rewrite_query($query, $rag, $key, (int)($rag['retrieval_rewrite_timeout'] ?? 30));
+            if (!empty($rewrite['ok']) && (string)($rewrite['query'] ?? '') !== '') {
+                $searchQuery = (string)$rewrite['query'];
+            }
+        }
+    }
+
+    $queryVector = null;
+    if ($mode === 'rewrite' && !empty($opts['rewrite_vector'])) {
+        $queryVector = $opts['rewrite_vector'];
+    } elseif (!empty($opts['query_vector'])) {
+        $queryVector = $opts['query_vector'];
+    }
+
+    $vector = rag_vector_search($pdo, $run, $searchQuery, $rag, $key, $candidates, $cfg, $embedTimeout, $queryVector);
+    $lexical = ($mode === 'hybrid' || $mode === 'rewrite')
+        ? rag_lexical_search($pdo, $run, $searchQuery, $rag, $candidates)
+        : [];
+    $results = rag_merge_rerank($vector['results'], $lexical, $searchQuery, $rag, $k, $mode);
+
+    return [
+        'query' => $query,
+        'search_query' => $searchQuery,
+        'rewritten_query' => $rewrite['query'] ?? ($opts['rewritten_query'] ?? null),
+        'mode' => $mode,
+        'strategy' => $strategy,
+        'candidates' => $candidates,
+        'k' => $k,
+        'vector_candidates' => count($vector['results']),
+        'lexical_candidates' => count($lexical),
+        'results' => $results,
+        'query_vector' => $vector['query_vector'],
+        'rewrite_usage' => $rewrite['usage'] ?? null,
     ];
 }
 
@@ -1568,29 +2132,22 @@ function rag_context_block(PDO $pdo, array $cfg, string $query): array
     }
 
     $k = max(1, min(20, (int)$rag['retrieval_k']));
-    // Look at more candidates than we return so the lexical filter still has
-    // enough to choose from; the vector scan itself is not affected by k.
-    $candidates = max(20, $k * 4);
+    // Retrieve a wider candidate set, then let the second-stage reranker decide
+    // what actually reaches the prompt.
+    $candidates = max($k, min(100, (int)($rag['retrieval_candidates'] ?? 20)));
     $timeout = max(15, (int)$rag['retrieval_timeout']);
-    $search = rag_search($pdo, $run, $query, $rag, $key, $candidates, $cfg, $timeout);
-
-    $stems = rag_retrieval_stems($query);
-    $minScore = (float)$rag['retrieval_min_score'];
-    $strongScore = max($minScore, (float)$rag['retrieval_strong_score']);
-    $picked = [];
-    foreach ($search['results'] as $row) {
-        $score = (float)($row['score'] ?? 0);
-        if ($score < $minScore) {
-            continue;
-        }
-        if ($score < $strongScore && !rag_retrieval_matches((string)($row['content'] ?? ''), $stems)) {
-            continue;
-        }
-        $picked[] = $row;
-        if (count($picked) >= $k) {
-            break;
-        }
-    }
+    $mode = (string)($rag['retrieval_mode'] ?? 'hybrid');
+    $search = rag_search($pdo, $run, $query, $rag, $key, $k, $cfg, $timeout, [
+        'mode' => $mode,
+        'candidates' => $candidates,
+    ]);
+    $picked = $search['results'];
+    $out['mode'] = (string)($search['mode'] ?? $mode);
+    $out['search_query'] = (string)($search['search_query'] ?? $query);
+    $out['rewritten_query'] = $search['rewritten_query'] ?? null;
+    $out['candidates'] = (int)($search['candidates'] ?? $candidates);
+    $out['vector_candidates'] = (int)($search['vector_candidates'] ?? 0);
+    $out['lexical_candidates'] = (int)($search['lexical_candidates'] ?? 0);
     if ($picked === []) {
         $out['skipped'] = 'no relevant chunks';
         return $out;

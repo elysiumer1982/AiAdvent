@@ -113,6 +113,9 @@ try {
                     'overlap_chars' => (int)$rag['overlap_chars'],
                     'structure_max_chars' => (int)$rag['structure_max_chars'],
                 ],
+                // True when lexical retrieval can use MySQL full-text instead of
+                // the slower in-PHP term scan.
+                'fulltext' => rag_has_fulltext($pdo),
                 'totals' => [
                     'runs' => count($runs),
                     'chunks' => $chunkTotal,
@@ -244,8 +247,178 @@ try {
             }
             $query = (string)($_GET['q'] ?? $_POST['q'] ?? '');
             $k = (int)($_GET['k'] ?? $_POST['k'] ?? 5);
-            $result = rag_search($pdo, $run, $query, $rag, (string)$cfg['key'], $k, $cfg);
+            $mode = (string)($_GET['mode'] ?? $_POST['mode'] ?? '');
+            $candidates = (int)($_GET['candidates'] ?? $_POST['candidates'] ?? 0);
+            $result = rag_search($pdo, $run, $query, $rag, (string)$cfg['key'], $k, $cfg, 180, [
+                'mode' => $mode !== '' ? $mode : (string)($rag['retrieval_mode'] ?? 'hybrid'),
+                'candidates' => $candidates > 0 ? $candidates : (int)($rag['retrieval_candidates'] ?? 20),
+            ]);
+            if (empty($_GET['debug']) && empty($_POST['debug'])) {
+                unset($result['query_vector']);
+            }
             rag_json(['ok' => true] + $result);
+            break;
+
+        case 'rewrite':
+            $query = trim((string)($_GET['q'] ?? $_POST['q'] ?? ''));
+            if ($query === '') {
+                throw new RuntimeException('q is required.');
+            }
+            rag_json(['ok' => true, 'rewrite' => rag_rewrite_query(
+                $query,
+                $rag,
+                (string)$cfg['key'],
+                (int)($rag['retrieval_rewrite_timeout'] ?? 30)
+            )]);
+            break;
+
+        case 'eval':
+            // Batch benchmark: run every requested mode over the same questions
+            // and both indexes, reusing query embeddings and rewrites.
+            set_time_limit(1800);
+            $body = json_decode((string)file_get_contents('php://input'), true);
+            if (!is_array($body)) {
+                throw new RuntimeException('JSON body is required.');
+            }
+            $questions = is_array($body['questions'] ?? null) ? $body['questions'] : [];
+            $strategies = is_array($body['strategies'] ?? null) ? $body['strategies'] : RAG_STRATEGIES;
+            $modes = is_array($body['modes'] ?? null) ? $body['modes'] : ['vector', 'filter', 'hybrid', 'rewrite'];
+            $k = max(1, min(20, (int)($body['k'] ?? 5)));
+            $candidates = max($k, min(100, (int)($body['candidates'] ?? ($rag['retrieval_candidates'] ?? 20))));
+            if ($questions === []) {
+                throw new RuntimeException('questions are required.');
+            }
+
+            $vectors = [];
+            $rewrites = [];
+            $rewriteVectors = [];
+            foreach ($questions as $q) {
+                $text = trim((string)($q['question'] ?? ''));
+                if ($text === '') {
+                    continue;
+                }
+                try {
+                    $vectors[$text] = rag_query_vector($text, $rag, (string)$cfg['key'], 180);
+                } catch (Throwable $e) {
+                    $vectors[$text] = null;
+                }
+            }
+            if (in_array('rewrite', $modes, true)) {
+                foreach ($questions as $q) {
+                    $text = trim((string)($q['question'] ?? ''));
+                    if ($text === '') {
+                        continue;
+                    }
+                    $rw = rag_rewrite_query($text, $rag, (string)$cfg['key'], (int)($rag['retrieval_rewrite_timeout'] ?? 30));
+                    $rewrites[$text] = $rw;
+                    if (!empty($rw['ok']) && (string)($rw['query'] ?? '') !== '') {
+                        try {
+                            $rewriteVectors[$text] = rag_query_vector((string)$rw['query'], $rag, (string)$cfg['key'], 180);
+                        } catch (Throwable $e) {
+                            $rewriteVectors[$text] = null;
+                        }
+                    }
+                }
+            }
+
+            $eval = [];
+            foreach ($strategies as $strategyName) {
+                $strategyName = (string)$strategyName;
+                $run = rag_latest_run($pdo, $strategyName);
+                if ($run === null || (string)$run['status'] !== 'ready') {
+                    $eval[] = [
+                        'strategy' => $strategyName,
+                        'error' => $run === null ? 'no run' : 'status ' . (string)$run['status'],
+                    ];
+                    continue;
+                }
+                foreach ($questions as $q) {
+                    $text = trim((string)($q['question'] ?? ''));
+                    if ($text === '') {
+                        continue;
+                    }
+                    $marker = (string)($q['marker'] ?? '');
+                    foreach ($modes as $mode) {
+                        $mode = (string)$mode;
+                        try {
+                            $opts = ['mode' => $mode, 'candidates' => $candidates];
+                            if ($mode === 'rewrite') {
+                                $opts['rewritten_query'] = $rewrites[$text]['query'] ?? null;
+                                $opts['rewrite_vector'] = $rewriteVectors[$text] ?? null;
+                            } else {
+                                $opts['query_vector'] = $vectors[$text] ?? null;
+                            }
+                            $res = rag_search($pdo, $run, $text, $rag, (string)$cfg['key'], $k, $cfg, 180, $opts);
+                            $rows = [];
+                            $hit = false;
+                            $junk = 0;
+                            $chars = 0;
+                            foreach ($res['results'] as $row) {
+                                $content = (string)($row['content'] ?? '');
+                                $rowHit = $marker !== '' && str_contains($content, $marker);
+                                if ($rowHit) {
+                                    $hit = true;
+                                } else {
+                                    $junk++;
+                                }
+                                $chars += function_exists('mb_strlen') ? mb_strlen($content, 'UTF-8') : strlen($content);
+                                $rows[] = [
+                                    'chunk_index' => (int)($row['chunk_index'] ?? 0),
+                                    'score' => (float)($row['score'] ?? 0),
+                                    'vector_score' => (float)($row['vector_score'] ?? 0),
+                                    'lexical_score' => (float)($row['lexical_score'] ?? 0),
+                                    'coverage' => (float)($row['coverage'] ?? 0),
+                                    'exact_hits' => (int)($row['exact_hits'] ?? 0),
+                                    'occurrences' => (int)($row['occurrences'] ?? 1),
+                                    'title' => (string)($row['title'] ?? ''),
+                                    'project' => (string)($row['project'] ?? ''),
+                                    'event_time' => (string)($row['event_time'] ?? ''),
+                                    'marker_hit' => $rowHit,
+                                    'snippet' => function_exists('mb_substr')
+                                        ? mb_substr($content, 0, 600, 'UTF-8')
+                                        : substr($content, 0, 600),
+                                ];
+                            }
+                            $eval[] = [
+                                'strategy' => $strategyName,
+                                'question_id' => (int)($q['id'] ?? 0),
+                                'question' => $text,
+                                'marker' => $marker,
+                                'mode' => $mode,
+                                'search_query' => (string)($res['search_query'] ?? $text),
+                                'rewritten_query' => $res['rewritten_query'] ?? null,
+                                'candidates' => (int)($res['candidates'] ?? $candidates),
+                                'vector_candidates' => (int)($res['vector_candidates'] ?? 0),
+                                'lexical_candidates' => (int)($res['lexical_candidates'] ?? 0),
+                                'result_count' => count($rows),
+                                'marker_hit' => $hit,
+                                'junk' => $junk,
+                                'chars' => $chars,
+                                'results' => $rows,
+                            ];
+                        } catch (Throwable $e) {
+                            $eval[] = [
+                                'strategy' => $strategyName,
+                                'question_id' => (int)($q['id'] ?? 0),
+                                'question' => $text,
+                                'marker' => $marker,
+                                'mode' => $mode,
+                                'error' => $e->getMessage(),
+                            ];
+                        }
+                    }
+                }
+            }
+            rag_json(['ok' => true, 'eval' => [
+                'k' => $k,
+                'candidates' => $candidates,
+                'rewrites' => array_map(static fn(array $r): array => [
+                    'ok' => (bool)($r['ok'] ?? false),
+                    'query' => (string)($r['query'] ?? ''),
+                    'error' => (string)($r['error'] ?? ''),
+                ], $rewrites),
+                'results' => $eval,
+            ]]);
             break;
 
         case 'reset':

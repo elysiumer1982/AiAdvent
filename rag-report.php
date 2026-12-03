@@ -71,11 +71,19 @@ try {
 
     $searchResult = null;
     $searchError = null;
-    $searchStrategy = (string)($_GET['strategy'] ?? 'structure');
+    $searchStrategy = (string)($_GET['strategy'] ?? ($rag['retrieval_strategy'] ?? 'size'));
+    $searchMode = (string)($_GET['mode'] ?? ($rag['retrieval_mode'] ?? 'hybrid'));
+    if (!in_array($searchMode, ['vector', 'filter', 'hybrid', 'rewrite'], true)) {
+        $searchMode = 'hybrid';
+    }
+    $searchCandidates = max(1, min(100, (int)($_GET['candidates'] ?? ($rag['retrieval_candidates'] ?? 20))));
     $searchQuery = trim((string)($_GET['q'] ?? ''));
     if ($searchQuery !== '' && isset($runs[$searchStrategy])) {
         try {
-            $searchResult = rag_search($pdo, $runs[$searchStrategy], $searchQuery, $rag, (string)$cfg['key'], (int)($_GET['k'] ?? 5), $cfg);
+            $searchResult = rag_search($pdo, $runs[$searchStrategy], $searchQuery, $rag, (string)$cfg['key'], (int)($_GET['k'] ?? 5), $cfg, 180, [
+                'mode' => $searchMode,
+                'candidates' => $searchCandidates,
+            ]);
         } catch (Throwable $e) {
             $searchError = $e->getMessage();
         }
@@ -222,6 +230,45 @@ Mid-word = the boundary splits a word. Structure chunks repeat the header if an 
 Embedding vectors are deduplicated per run: the structure index stores one vector per distinct event signature (and per part when an event is split) and reuses it across all matching event chunks.</p>
 </div>
 
+<h2>10-question retrieval benchmark</h2>
+<div class="panel">
+<p class="small muted">Same 10 questions, <code>k=5</code>, <code>candidates=20</code>, both indexes. A marker hit means the retrieved context contains the exact answer marker (trace ID, fingerprint, RFC number, version, class name, count or endpoint). Junk means a retrieved chunk without the marker. The <strong>size + hybrid</strong> configuration wins: 10/10 hits, 15 junk chunks and 44k context chars.</p>
+<table>
+<thead><tr><th>Index</th><th>Mode</th><th>Marker hits</th><th>Top-1 hit</th><th>Junk chunks</th><th>Context chars</th></tr></thead>
+<tbody>
+<tr><td>size</td><td>vector</td><td class="num">9/10</td><td class="num">5/10</td><td class="num">24</td><td class="num">49,652</td></tr>
+<tr><td>size</td><td>filter</td><td class="num">9/10</td><td class="num">7/10</td><td class="num">21</td><td class="num">48,128</td></tr>
+<tr class="good"><td><strong>size</strong></td><td><strong>hybrid</strong></td><td class="num"><strong>10/10</strong></td><td class="num">8/10</td><td class="num"><strong>15</strong></td><td class="num"><strong>44,032</strong></td></tr>
+<tr><td>size</td><td>rewrite</td><td class="num">10/10</td><td class="num">8/10</td><td class="num">15</td><td class="num">44,032</td></tr>
+<tr><td>structure</td><td>vector</td><td class="num">10/10</td><td class="num">8/10</td><td class="num">32</td><td class="num">98,001</td></tr>
+<tr><td>structure</td><td>filter</td><td class="num">10/10</td><td class="num">8/10</td><td class="num">22</td><td class="num">88,697</td></tr>
+<tr><td>structure</td><td>hybrid</td><td class="num">10/10</td><td class="num">8/10</td><td class="num">22</td><td class="num">84,310</td></tr>
+<tr><td>structure</td><td>rewrite</td><td class="num">10/10</td><td class="num">9/10</td><td class="num">20</td><td class="num">77,417</td></tr>
+</tbody>
+</table>
+<p class="small muted">Structure chunks average 5.1k chars, so a retrieved chunk often contains several unrelated facts; vector-only still scores 10/10 but leaves 32 junk chunks and 98k chars. The size index uses 1k windows, exposes the vector miss on the exact count <code>22392</code> (9/10), and lexical search recovers it (10/10). Filtering alone cannot recover it because the chunk never enters the vector candidate set.</p>
+</div>
+
+<h2>Per-question result (hybrid)</h2>
+<div class="panel">
+<table>
+<thead><tr><th>#</th><th>Question</th><th>Marker</th><th>size hybrid</th><th>structure hybrid</th></tr></thead>
+<tbody>
+<tr><td class="num">1</td><td>Which SMTP host and port does the failing mail health check report?</td><td><code>massmail.lmru.tech, port: 25</code></td><td class="good">hit · 0 junk · 5,120 chars</td><td>hit · 4 junk · 27,975 chars</td></tr>
+<tr><td class="num">2</td><td>Which trace ID belongs to the Mail health check failures at 12:54:37?</td><td><code>c6d8a7ffa306c8445fa401e4f7a32372</code></td><td class="good">hit · 4 junk · 5,120 chars</td><td class="good">hit · 0 junk · 27,975 chars</td></tr>
+<tr><td class="num">3</td><td>Which certificate fingerprint does the crowd-sync cronjob log?</td><td><code>sha256/n6Jm1cgQyXb5icDNhzcDvaFVH+UWFnW+P4BNP4zCt0Q=</code></td><td class="good">hit · 0 junk · 5,120 chars</td><td>hit · 3 junk · 4,650 chars</td></tr>
+<tr><td class="num">4</td><td>Which RFC numbers are cited for the invalid character in the request target?</td><td><code>RFC 7230 and RFC 3986</code></td><td class="good">hit · 4 junk · 5,120 chars</td><td>hit · 3 junk · 2,766 chars</td></tr>
+<tr><td class="num">5</td><td>Which MCP protocol version does the desktop client use when it initializes?</td><td><code>Protocol: 2025-11-25</code></td><td class="good">hit · 0 junk · 5,120 chars</td><td class="good">hit · 0 junk · 4,576 chars</td></tr>
+<tr><td class="num">6</td><td>Which version of the desktop MCP client sends the initialize request?</td><td><code>version=2.0.22</code></td><td class="good">hit · 2 junk · 5,120 chars</td><td>hit · 4 junk · 4,576 chars</td></tr>
+<tr><td class="num">7</td><td>Which MCP resource request type is unsupported and logged as a missing handler?</td><td><code>resources/templates/list</code></td><td class="good">hit · 4 junk · 5,120 chars</td><td>hit · 4 junk · 3,522 chars</td></tr>
+<tr><td class="num">8</td><td>Which blob cleanup run processed 22392 tasks?</td><td><code>22392 blob remove tasks processed</code></td><td class="good">hit · 0 junk · 1,024 chars</td><td class="good">hit · 0 junk · 368 chars</td></tr>
+<tr><td class="num">9</td><td>Which logger class records the successful LDAP login for username 60122293?</td><td><code>io.qameta.allure.uaa.authentication.ldap.LdapAuthenticationApiHandler</code></td><td class="good">hit · 1 junk · 2,048 chars</td><td class="good">hit · 0 junk · 403 chars</td></tr>
+<tr><td class="num">10</td><td>Which OIDC discovery endpoint is requested but has no mapping?</td><td><code>/api/mcp/.well-known/openid-configuration</code></td><td class="good">hit · 0 junk · 5,120 chars</td><td>hit · 4 junk · 7,499 chars</td></tr>
+</tbody>
+</table>
+<p class="small muted">Query rewriting ties hybrid on the size index (10/10, 15 junk, 44k chars) but adds a model call, so <code>retrieval_mode=hybrid</code> remains the default. The rewrite variant improves structure top-1 from 8/10 to 9/10 and cuts its context to 77k chars, which is still larger than size hybrid.</p>
+</div>
+
 <h2>Sample chunks</h2>
 <?php foreach (['size', 'structure'] as $strategy): ?>
   <?php if (!isset($samples[$strategy])) continue; ?>
@@ -253,28 +300,52 @@ Embedding vectors are deduplicated per run: the structure index stores one vecto
       <option value="size"<?= $searchStrategy === 'size' ? ' selected' : '' ?>>size</option>
     </select>
   </label>
+  <label>Mode
+    <select name="mode">
+      <?php foreach (['vector', 'filter', 'hybrid', 'rewrite'] as $mode): ?>
+        <option value="<?= $mode ?>"<?= $searchMode === $mode ? ' selected' : '' ?>><?= $mode ?></option>
+      <?php endforeach; ?>
+    </select>
+  </label>
   <label>Query
-    <input type="text" name="q" value="<?= rag_h($searchQuery) ?>" placeholder="e.g. mediaUrl undefined">
+    <input type="text" name="q" value="<?= rag_h($searchQuery) ?>" placeholder="e.g. 22392 blob remove tasks processed">
   </label>
   <label>Results
     <input type="number" name="k" min="1" max="20" value="<?= (int)($_GET['k'] ?? 5) ?>">
+  </label>
+  <label>Candidates
+    <input type="number" name="candidates" min="1" max="100" value="<?= $searchCandidates ?>">
   </label>
   <button type="submit">Search</button>
 </form>
 <?php if ($searchError !== null): ?>
   <p class="bad"><?= rag_h($searchError) ?></p>
 <?php elseif ($searchResult !== null): ?>
-  <p class="small muted"><?= rag_fmt_int(count($searchResult['results'])) ?> result(s) from the <?= rag_h($searchResult['strategy']) ?> index.</p>
+  <p class="small muted"><?= rag_fmt_int(count($searchResult['results'])) ?> result(s) from the <?= rag_h($searchResult['strategy']) ?> index
+    · mode <strong><?= rag_h($searchResult['mode'] ?? $searchMode) ?></strong>
+    · search query <code><?= rag_h($searchResult['search_query'] ?? $searchQuery) ?></code>
+    · <?= (int)($searchResult['candidates'] ?? $searchCandidates) ?> candidates
+    (vector <?= (int)($searchResult['vector_candidates'] ?? 0) ?>, lexical <?= (int)($searchResult['lexical_candidates'] ?? 0) ?>)</p>
+  <?php if (!empty($searchResult['rewritten_query'])): ?>
+    <p class="small muted">rewritten query: <code><?= rag_h($searchResult['rewritten_query']) ?></code></p>
+  <?php endif; ?>
   <?php foreach ($searchResult['results'] as $result): ?>
     <div class="result">
       <p><span class="score"><?= rag_h(number_format((float)$result['score'], 4)) ?></span>
-        · <?= rag_h($result['title'] ?: 'no title') ?>
-        · <?= rag_h($result['project'] ?: 'no project') ?>
-        · <?= rag_h($result['event_time'] ?: '') ?>
+        · vector <?= rag_h(number_format((float)($result['vector_score'] ?? 0), 4)) ?>
+        · lexical <?= rag_h(number_format((float)($result['lexical_score'] ?? 0), 4)) ?>
+        · coverage <?= rag_h(number_format((float)($result['coverage'] ?? 0), 2)) ?>
+        · exact <?= (int)($result['exact_hits'] ?? 0) ?>
+        <?php foreach (($result['sources'] ?? []) as $source): ?>
+          <span class="badge <?= $source === 'vector' ? 'ok' : 'warn' ?>"><?= rag_h($source) ?></span>
+        <?php endforeach; ?>
         <?php if ((int)$result['occurrences'] > 1): ?><span class="badge">×<?= rag_fmt_int((int)$result['occurrences']) ?></span><?php endif; ?>
         <?php if (!$result['has_context']): ?><span class="badge bad">no context</span><?php endif; ?>
         <?php if ($result['cuts_event']): ?><span class="badge warn">cut</span><?php endif; ?>
       </p>
+      <p class="small muted"><?= rag_h($result['title'] ?: 'no title') ?>
+        · <?= rag_h($result['project'] ?: 'no project') ?>
+        · <?= rag_h($result['event_time'] ?: '') ?></p>
       <pre><?= rag_h(mb_substr($result['content'], 0, 600)) ?></pre>
     </div>
   <?php endforeach; ?>
@@ -284,7 +355,10 @@ Embedding vectors are deduplicated per run: the structure index stores one vecto
 <p class="foot">Indexes live in MySQL tables <code>rag_runs</code> and <code>rag_chunks</code> on the app host.
 Embeddings are L2-normalised float32 BLOBs (<?= (int)$rag['embedding_dim'] ?> dims) from
 <code><?= rag_h($rag['embedding_model']) ?></code>. Search scans the selected run with cosine similarity;
-the structure index groups by message hash, so repeated events are returned once with an occurrence count.</p>
+the structure index groups by message hash, so repeated events are returned once with an occurrence count.
+Hybrid mode merges cosine candidates with MySQL full-text and exact-identifier matches, then applies the
+second-stage reranker and relevance filter. Identifier queries keep only chunks containing the exact
+trace ID, fingerprint, count or version string.</p>
 </div>
 </body>
 </html>
