@@ -481,6 +481,59 @@ const ENGINES = [
     ],
 ];
 
+// Merge the built-in engines with any OpenAI-compatible gateway configured in
+// config.php. GPUStack entries are exposed as Lemana_<model>, so they are easy
+// to spot in the engine selector and cannot collide with the built-in IDs.
+function merge_gateway_engines(array $engines, array $gateway, string $prefix): array
+{
+    $url = trim((string)($gateway['url'] ?? ''));
+    $key = trim((string)($gateway['key'] ?? ''));
+    $models = is_array($gateway['models'] ?? null) ? $gateway['models'] : [];
+    if ($url === '' || $key === '') {
+        return $engines;
+    }
+    $labelPrefix = $prefix === 'local_' ? 'Local · ' : 'Lemana · ';
+    foreach ($models as $model => $label) {
+        $model = trim((string)$model);
+        if ($model === '') {
+            continue;
+        }
+        $id = $prefix . $model;
+        $label = trim((string)$label);
+        $engines[$id] = [
+            'label' => $labelPrefix . ($label !== '' ? $label : $model),
+            'url' => $url,
+            'model' => $model,
+            'key' => $key,
+            // These gateways answer without the local/MCP tool schema; keeping
+            // tools off avoids provider-specific schema rejections.
+            'tools' => false,
+        ];
+    }
+    return $engines;
+}
+
+function configured_engines(array $cfg): array
+{
+    $engines = ENGINES;
+    $engines = merge_gateway_engines(
+        $engines,
+        is_array($cfg['gpustack'] ?? null) ? $cfg['gpustack'] : [],
+        'Lemana_'
+    );
+    $engines = merge_gateway_engines(
+        $engines,
+        is_array($cfg['local_llm'] ?? null) ? $cfg['local_llm'] : [],
+        'local_'
+    );
+    return $engines;
+}
+
+function agent_engines(): array
+{
+    return is_array($GLOBALS['agent_engines'] ?? null) ? $GLOBALS['agent_engines'] : ENGINES;
+}
+
 function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): array
 {
     if (empty($cfg['key']) || empty($engine['url']) || empty($engine['model'])) {
@@ -535,6 +588,10 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
     }
 
     $startedAt = microtime(true);
+    $engineKey = trim((string)($engine['key'] ?? ''));
+    if ($engineKey === '') {
+        $engineKey = (string)($cfg['key'] ?? '');
+    }
     $ch = curl_init($engine['url']);
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
@@ -543,7 +600,7 @@ function ask_ai(array $messages, array $cfg, array $engine, array $opts = []): a
         CURLOPT_TIMEOUT => (int)($cfg['timeout'] ?? 60),
         CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
-            'Authorization: Bearer ' . $cfg['key'],
+            'Authorization: Bearer ' . $engineKey,
             'User-Agent: ai-text-webapp/1.0',
             // Required by OpenCode Go; one id per request (no conversation state).
             'x-opencode-session: ' . bin2hex(random_bytes(16)),
@@ -1054,27 +1111,45 @@ function ask_with_tools(array $messages, array $cfg, array $engine, array $opts,
     $mcpSessions = [];
     $mcpMap = [];
     $mcpErrors = [];
+    $useTools = ($engine['tools'] ?? true) !== false;
+
+    if (!$useTools) {
+        foreach ($messages as $index => $message) {
+            if (($message['role'] ?? '') === 'system') {
+                $messages[$index]['content'] = (string)($message['content'] ?? '')
+                    . "\n\nTOOLS DISABLED\nTools are not available for this model. Answer directly from the "
+                    . "conversation and the retrieved context; do not claim to have called a tool.";
+                break;
+            }
+        }
+    }
 
     try {
         // Connect once per turn, list tools, then reuse the session for every call
         // the model makes in this turn. A failing server is skipped, never fatal.
-        foreach (mcp_config($cfg) as $serverName => $server) {
-            try {
-                $mcpSessions[$serverName] = mcp_open_session($server);
-            } catch (Throwable $e) {
-                $mcpErrors[$serverName] = $e->getMessage();
-                error_log('MCP ' . $serverName . ' unavailable: ' . $e->getMessage());
+        // Some OpenAI-compatible gateways reject complex tool schemas, so an
+        // engine can opt out with 'tools' => false.
+        if ($useTools) {
+            foreach (mcp_config($cfg) as $serverName => $server) {
+                try {
+                    $mcpSessions[$serverName] = mcp_open_session($server);
+                } catch (Throwable $e) {
+                    $mcpErrors[$serverName] = $e->getMessage();
+                    error_log('MCP ' . $serverName . ' unavailable: ' . $e->getMessage());
+                }
             }
         }
 
         $toolOpts = $opts;
-        $toolOpts['tools'] = array_merge(tool_definitions(), mcp_tool_definitions($mcpSessions, $mcpMap));
         $toolNames = [];
-        foreach ($toolOpts['tools'] as $definition) {
-            $toolNames[] = (string)($definition['function']['name'] ?? '');
+        if ($useTools) {
+            $toolOpts['tools'] = array_merge(tool_definitions(), mcp_tool_definitions($mcpSessions, $mcpMap));
+            foreach ($toolOpts['tools'] as $definition) {
+                $toolNames[] = (string)($definition['function']['name'] ?? '');
+            }
         }
 
-        $mcpPrompt = mcp_prompt($mcpSessions);
+        $mcpPrompt = $useTools ? mcp_prompt($mcpSessions) : '';
         if ($mcpPrompt !== '') {
             foreach ($messages as $index => $message) {
                 if (($message['role'] ?? '') === 'system') {
@@ -2095,7 +2170,7 @@ function parse_temperature(string $raw, float $max): ?float
 
 function supports_temperature(string $engineId): bool
 {
-    return isset(ENGINES[$engineId]['temperature_max']);
+    return isset(agent_engines()[$engineId]['temperature_max']);
 }
 
 function parse_context_messages(string $raw): int
@@ -2126,7 +2201,7 @@ function resolve_context_window($value): int
 
 function temperature_max(string $engineId): float
 {
-    return (float)(ENGINES[$engineId]['temperature_max'] ?? 2.0);
+    return (float)(agent_engines()[$engineId]['temperature_max'] ?? 2.0);
 }
 
 function temperature_limit_label(float $max): string
@@ -2136,11 +2211,11 @@ function temperature_limit_label(float $max): string
 
 function resolve_engine_id(string $id, array $cfg): string
 {
-    if (isset(ENGINES[$id])) {
+    if (isset(agent_engines()[$id])) {
         return $id;
     }
     $default = (string)($cfg['default_engine'] ?? '');
-    return isset(ENGINES[$default]) ? $default : 'glm-5.3-flash';
+    return isset(agent_engines()[$default]) ? $default : 'glm-5.3-flash';
 }
 
 function h(string $s): string
@@ -2153,6 +2228,7 @@ $cfg = is_file($cfgFile) ? require $cfgFile : [];
 if (!is_array($cfg)) {
     $cfg = [];
 }
+$GLOBALS['agent_engines'] = configured_engines($cfg);
 
 session_set_cookie_params([
     'lifetime' => 0,
@@ -2451,7 +2527,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
     $temperatureRaw = trim((string)($_POST['temperature'] ?? ''));
     $engineRaw = trim((string)($_POST['engine'] ?? ''));
 
-    if ($engineRaw !== '' && !isset(ENGINES[$engineRaw])) {
+    if ($engineRaw !== '' && !isset(agent_engines()[$engineRaw])) {
         $error = 'Unknown AI engine.';
     } elseif ($engineRaw !== '') {
         $engineId = $engineRaw;
@@ -2596,7 +2672,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             if ($cutoff > $summarizedUpto) {
                 $older = array_slice($conversation, $summarizedUpto, $cutoff - $summarizedUpto);
                 $summaryStarted = microtime(true);
-                $updated = update_summary($summary, $older, $cfg, ENGINES[$engineId]);
+                $updated = update_summary($summary, $older, $cfg, agent_engines()[$engineId]);
                 $summarySeconds = microtime(true) - $summaryStarted;
                 if ($updated !== null) {
                     $summaryUpdated = true;
@@ -2670,35 +2746,95 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             }
 
             // Retrieval runs before the model call so the answer sees the passages
-            // that match this turn. Follow-ups are often too short to embed alone
-            // ("why?"), so a short prompt borrows the previous user message as
-            // query context. A failure here never blocks the chat.
+            // that match this turn. Follow-ups are often elliptical ("what port
+            // does it use?"), so the question is first rewritten into a standalone
+            // query from the recent dialogue. The raw phrase is kept and, for
+            // follow-ups, searched separately so the UI can show the difference.
             $retrievalQuery = $prompt;
-            if (text_length($retrievalQuery) < 40) {
-                for ($i = count($history) - 1; $i >= 0; $i--) {
-                    if (($history[$i]['role'] ?? '') !== 'user') {
-                        continue;
-                    }
-                    $previous = trim((string)($history[$i]['content'] ?? ''));
-                    if ($previous !== '') {
-                        $retrievalQuery = text_cut($previous, 300) . "\n" . $retrievalQuery;
-                    }
-                    break;
-                }
-            }
+            $reconstruction = [
+                'raw' => $prompt,
+                'reconstructed' => $prompt,
+                'changed' => false,
+                'method' => 'raw',
+                'subject' => '',
+                'duration' => 0.0,
+                'error' => null,
+            ];
+            $retrievalComparison = null;
+            $retrievalSources = [];
             $retrieval = [
                 'enabled' => false,
                 'strategy' => '',
                 'results' => 0,
                 'chars' => 0,
                 'block' => '',
+                'passages' => [],
+                'top_score' => 0.0,
+                'threshold' => 0.0,
+                'weak' => true,
                 'error' => null,
                 'skipped' => 'disabled',
             ];
             if (is_array($cfg['rag'] ?? null) && !empty($cfg['rag']['retrieval_enabled'])) {
                 try {
                     $pdo = rag_ensure_db($pdo, $cfg);
+                    if (function_exists('rag_db')) {
+                        // Local deployments may not have the RAG schema yet. Creating
+                        // it here is harmless on the live host and lets retrieval
+                        // report "index not built" instead of a missing-table error.
+                        rag_db($pdo);
+                    }
+                    $queryFacts = trim((string)$user['rule']);
+                    foreach ($memoryFacts as $fact) {
+                        $queryFacts .= "\n- " . (string)($fact['fact_key'] ?? '') . ' = '
+                            . (string)($fact['fact_value'] ?? '');
+                    }
+                    $reconstruction = rag_reconstruct_question($cfg, $prompt, $history, [
+                        'goal' => (string)$activeTask['name'],
+                        'task_summary' => $taskMemoryIncluded ? $summary : '',
+                        'long_term' => $queryFacts,
+                        'history_limit' => 10,
+                    ]);
+                    $retrievalQuery = trim((string)($reconstruction['reconstructed'] ?? $prompt));
+                    if ($retrievalQuery === '') {
+                        $retrievalQuery = $prompt;
+                    }
+
+                    // Run the raw phrase too when this looks like an elliptical
+                    // follow-up, so the comparison is measured on the same turn.
+                    $looksLikeFollowup = $reconstruction['changed']
+                        || text_length($prompt) < 80
+                        || preg_match('/\b(it|its|this|that|these|those|they|them|same|there|also)\b/i', $prompt) === 1;
+                    $rawRetrieval = null;
+                    if ($looksLikeFollowup && !empty($cfg['rag']['retrieval_compare'] ?? true)) {
+                        try {
+                            $rawRetrieval = rag_context_block($pdo, $cfg, $prompt);
+                        } catch (Throwable $e) {
+                            $rawRetrieval = null;
+                            error_log('RAG raw comparison failed: ' . $e->getMessage());
+                        }
+                    }
+
                     $retrieval = rag_context_block($pdo, $cfg, $retrievalQuery);
+                    if (is_array($rawRetrieval)) {
+                        $retrievalComparison = [
+                            'raw' => rag_retrieval_digest($rawRetrieval),
+                            'reconstructed' => rag_retrieval_digest($retrieval),
+                        ];
+                    }
+                    if (empty($retrieval['weak'])) {
+                        foreach (array_slice((array)($retrieval['passages'] ?? []), 0, 5) as $passage) {
+                            $retrievalSources[] = [
+                                'ref' => (string)($passage['ref'] ?? ''),
+                                'chunk_id' => (string)($passage['chunk_id'] ?? ''),
+                                'section' => (string)($passage['section'] ?? ''),
+                                'title' => (string)($passage['title'] ?? ''),
+                                'project' => (string)($passage['project'] ?? ''),
+                                'event_time' => (string)($passage['event_time'] ?? ''),
+                                'score' => round((float)($passage['score'] ?? 0), 4),
+                            ];
+                        }
+                    }
                 } catch (Throwable $e) {
                     $retrieval['error'] = $e->getMessage();
                     error_log('RAG retrieval failed: ' . $e->getMessage());
@@ -2707,6 +2843,18 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $retrievalBlock = (string)($retrieval['block'] ?? '');
             if ($retrievalBlock !== '') {
                 $system .= "\n\n" . $retrievalBlock;
+            }
+            if (!empty($reconstruction['changed']) && $retrievalQuery !== $prompt) {
+                $system .= "\n\nFOLLOW-UP RECONSTRUCTION\n"
+                    . 'The latest user message is an elliptical follow-up. Before retrieval it was expanded to: "'
+                    . $retrievalQuery . '". Answer the user\'s original message using the retrieved passages; '
+                    . 'do not mention the rewrite unless the user asks about it.';
+            }
+            if ($retrievalBlock !== '') {
+                $system .= "\n\nRETRIEVAL TURN NOTE\n"
+                    . 'Answer from the retrieved event-log passages when they contain the requested value. Do not '
+                    . 'call get_current_time or repeat a log lookup with a tool; only call a tool when the user '
+                    . 'explicitly asks for live weather, a random number, or another external service.';
             }
 
             $apiMessages = [['role' => 'system', 'content' => $system]];
@@ -2742,9 +2890,20 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                 'task_chars' => $summary !== '' ? text_length($summary) : 0,
                 'window' => $windowSize,
                 'estimated' => true,
+                'query' => [
+                    'raw' => $prompt,
+                    'reconstructed' => $retrievalQuery,
+                    'changed' => !empty($reconstruction['changed']),
+                    'method' => (string)($reconstruction['method'] ?? 'raw'),
+                    'subject' => (string)($reconstruction['subject'] ?? ''),
+                    'duration' => round((float)($reconstruction['duration'] ?? 0), 3),
+                    'error' => $reconstruction['error'] ?? null,
+                    'comparison' => $retrievalComparison,
+                ],
+                'sources' => $retrievalSources,
             ];
 
-            $result = ask_with_tools($apiMessages, $cfg, ENGINES[$engineId], [
+            $result = ask_with_tools($apiMessages, $cfg, agent_engines()[$engineId], [
                 'stop' => $stop,
                 'max_tokens' => $maxTokens,
                 'reasoning' => $reasoning,
@@ -2779,7 +2938,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     $prompt,
                     $answer,
                     $cfg,
-                    ENGINES[$engineId]
+                    agent_engines()[$engineId]
                 );
                 $invariantChecks++;
                 $invariantSeconds += (float)$lastInvariantCheck['duration'];
@@ -2797,7 +2956,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
                     'role' => 'system',
                     'content' => invariant_retry_note($lastInvariantCheck['violations']),
                 ];
-                $retry = ask_with_tools($retryMessages, $cfg, ENGINES[$engineId], [
+                $retry = ask_with_tools($retryMessages, $cfg, agent_engines()[$engineId], [
                     'stop' => $stop,
                     'max_tokens' => $maxTokens,
                     'reasoning' => $reasoning,
@@ -2860,7 +3019,7 @@ if ($isPost && $loggedIn && isset($_POST['text'])) {
             $completionTokens = token_count($usage['completion_tokens'] ?? null);
             $totalTokens = token_count($usage['total_tokens'] ?? null);
             $lastStats = [
-                'engine' => ENGINES[$engineId]['label'],
+                'engine' => agent_engines()[$engineId]['label'],
                 'prompt_tokens' => $promptTokens,
                 'completion_tokens' => $completionTokens,
                 'total_tokens' => $totalTokens,
@@ -2923,6 +3082,50 @@ if ($diskFree !== false && $diskTotal !== false && $diskTotal > 0) {
         . ' (' . number_format($diskFree / $diskTotal * 100, 0) . '%)';
 }
 
+// Aggregate the per-message raw/reconstructed retrieval comparison for the
+// active task. The chat panel shows gate pass counts; the dedicated comparison
+// page checks the exact target chunk for each scripted follow-up.
+$followupStats = [
+    'total' => 0,
+    'changed' => 0,
+    'raw_pass' => 0,
+    'reconstructed_pass' => 0,
+    'improved' => 0,
+    'regressed' => 0,
+];
+foreach ($history as $historyMessage) {
+    if (!is_array($historyMessage) || (string)($historyMessage['role'] ?? '') !== 'assistant') {
+        continue;
+    }
+    $queryInfo = $historyMessage['memory']['query'] ?? null;
+    if (!is_array($queryInfo) || empty($queryInfo['comparison'])) {
+        continue;
+    }
+    $rawDigest = $queryInfo['comparison']['raw'] ?? null;
+    $reconstructedDigest = $queryInfo['comparison']['reconstructed'] ?? null;
+    if (!is_array($rawDigest) || !is_array($reconstructedDigest)) {
+        continue;
+    }
+    $followupStats['total']++;
+    if (!empty($queryInfo['changed'])) {
+        $followupStats['changed']++;
+    }
+    $rawPass = empty($rawDigest['weak']) && (int)($rawDigest['results'] ?? 0) > 0;
+    $reconstructedPass = empty($reconstructedDigest['weak']) && (int)($reconstructedDigest['results'] ?? 0) > 0;
+    if ($rawPass) {
+        $followupStats['raw_pass']++;
+    }
+    if ($reconstructedPass) {
+        $followupStats['reconstructed_pass']++;
+    }
+    if (!$rawPass && $reconstructedPass) {
+        $followupStats['improved']++;
+    }
+    if ($rawPass && !$reconstructedPass) {
+        $followupStats['regressed']++;
+    }
+}
+
 header('Content-Type: text/html; charset=utf-8');
 ?>
 <!doctype html>
@@ -2958,10 +3161,10 @@ h1{font-size:20px;color:var(--text-strong);margin:0 0 12px}
 h2{font-size:16px;color:var(--text-strong);margin:16px 0 8px}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:2012px}
+.chat-row{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start;max-width:100%}
 #chat{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px;height:382px;overflow-y:auto;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:8px 12px;display:flex;flex-direction:column;gap:8px}
-.chat-col{flex:1 1 700px;min-width:0;width:1214px;max-width:1214px}
+.chat-col{flex:1 1 900px;min-width:0;width:auto;max-width:calc(100% - 798px)}
 .chat-col #chat{flex:0 0 auto;width:100%;max-width:100%}
 #branch-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--bg-weak);
   border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin:0 0 8px;font-size:13px}
@@ -3073,6 +3276,25 @@ details.task-memory .text{margin-top:4px;max-height:180px;overflow:auto;white-sp
 .mem-usage{margin:8px 0 0;padding:5px 8px;border-top:1px dashed var(--border);color:var(--text-weak);font-size:11.5px}
 .mem-usage strong{color:var(--ai);font-size:11.5px;letter-spacing:.03em;text-transform:uppercase}
 .mem-usage .mem-note{display:block;margin-top:2px;color:var(--text-weak)}
+.reconstruct{margin:8px 0 0;padding:6px 8px;border-top:1px dashed var(--border);color:var(--text-weak);font-size:11.5px}
+.reconstruct strong{color:var(--user);font-size:11.5px;letter-spacing:.03em;text-transform:uppercase}
+.reconstruct .raw{color:var(--text-weak);text-decoration:line-through}
+.reconstruct .arrow{color:var(--accent);margin:0 4px}
+.reconstruct .full{color:var(--text-strong)}
+.reconstruct .method{display:block;margin-top:2px;color:var(--text-weak);font-size:11px}
+.compare{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:4px;font-size:11.5px}
+.compare .pass{color:var(--ai)}
+.compare .fail{color:var(--danger)}
+.sources{margin:8px 0 0;padding:6px 8px;border-top:1px dashed var(--border);color:var(--text-weak);font-size:11.5px}
+.sources strong{color:var(--ai);font-size:11.5px;letter-spacing:.03em;text-transform:uppercase}
+.sources .source{display:block;margin-top:2px}
+.sources .src-ref{color:var(--accent)}
+#followup-panel{margin:0 0 8px;padding:7px 10px;border:1px solid hsl(62,45%,32%);background:hsl(62,30%,9%);
+  border-radius:6px;color:var(--text);font-size:12.5px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
+#followup-panel strong{color:var(--accent);text-transform:uppercase;letter-spacing:.04em;font-size:11.5px}
+#followup-panel .ok{color:var(--ai)}
+#followup-panel .bad{color:var(--danger)}
+#followup-panel a{margin-left:auto;font-weight:600}
 .invariant-note{margin:8px 0 0;padding:5px 8px;border-top:1px dashed var(--border);color:var(--text-weak);font-size:11.5px}
 .invariant-note strong{font-size:11.5px;letter-spacing:.03em;text-transform:uppercase}
 .invariant-note.ok strong{color:var(--ai)}
@@ -3183,6 +3405,18 @@ foreach ($state['checkpoints'] as $checkpoint) {
 </form>
 <form method="post" action="" class="bb-cp"><button type="submit" name="create_checkpoint" value="1">◆ Checkpoint</button></form>
 </div>
+
+<?php if ($followupStats['total'] > 0): ?>
+<div id="followup-panel" role="status">
+<strong>Follow-up retrieval</strong>
+<span><?= (int)$followupStats['total'] ?> measured</span>
+<span class="<?= $followupStats['raw_pass'] > 0 ? 'ok' : 'bad' ?>">raw query gate: <?= (int)$followupStats['raw_pass'] ?>/<?= (int)$followupStats['total'] ?></span>
+<span class="<?= $followupStats['reconstructed_pass'] > 0 ? 'ok' : 'bad' ?>">reconstructed: <?= (int)$followupStats['reconstructed_pass'] ?>/<?= (int)$followupStats['total'] ?></span>
+<span>improved: <?= (int)$followupStats['improved'] ?></span>
+<span>regressed: <?= (int)$followupStats['regressed'] ?></span>
+<a href="rag-compare.php">Full before/after comparison &rarr;</a>
+</div>
+<?php endif; ?>
 <div id="chat">
 <?php foreach ($checkpointMarkers[0] ?? [] as $marker): ?>
 <?= checkpoint_html($marker['cp'], $marker['actions']) ?>
@@ -3254,6 +3488,38 @@ if (is_string($argsJson) && $argsJson !== '' && $argsJson !== '{}') {
 <?php elseif (($mem['retrieval_status'] ?? '') !== '' && ($mem['retrieval_status'] ?? '') !== 'disabled'): ?>
 <span class="mem-note">No retrieved context (<?= h((string)$mem['retrieval_status']) ?>).</span>
 <?php endif; ?>
+<?php $queryInfo = is_array($mem['query'] ?? null) ? $mem['query'] : null; ?>
+<?php if (is_array($queryInfo) && !empty($queryInfo['changed'])): ?>
+<div class="reconstruct" role="note">
+<strong>Follow-up reconstruction:</strong>
+<span class="raw">raw: &ldquo;<?= h((string)($queryInfo['raw'] ?? '')) ?>&rdquo;</span>
+<span class="arrow">&rarr;</span>
+<span class="full">&ldquo;<?= h((string)($queryInfo['reconstructed'] ?? '')) ?>&rdquo;</span>
+<span class="method">method: <?= h((string)($queryInfo['method'] ?? 'llm')) ?><?= !empty($queryInfo['subject']) ? ' &middot; subject: ' . h((string)$queryInfo['subject']) : '' ?><?= !empty($queryInfo['duration']) ? ' &middot; ' . number_format((float)$queryInfo['duration'], 2) . ' s' : '' ?></span>
+<?php $cmp = is_array($queryInfo['comparison'] ?? null) ? $queryInfo['comparison'] : null; ?>
+<?php if (is_array($cmp)): ?>
+<?php
+$rawDigest = is_array($cmp['raw'] ?? null) ? $cmp['raw'] : [];
+$recDigest = is_array($cmp['reconstructed'] ?? null) ? $cmp['reconstructed'] : [];
+$rawPass = empty($rawDigest['weak']) && (int)($rawDigest['results'] ?? 0) > 0;
+$recPass = empty($recDigest['weak']) && (int)($recDigest['results'] ?? 0) > 0;
+?>
+<div class="compare">
+<span class="<?= $rawPass ? 'pass' : 'fail' ?>">raw retrieval: top <?= number_format((float)($rawDigest['top_score'] ?? 0), 3) ?> &middot; <?= $rawPass ? 'gate passed' : 'gate rejected' ?></span>
+<span class="<?= $recPass ? 'pass' : 'fail' ?>">reconstructed retrieval: top <?= number_format((float)($recDigest['top_score'] ?? 0), 3) ?> &middot; <?= $recPass ? 'gate passed' : 'gate rejected' ?></span>
+</div>
+<?php endif; ?>
+</div>
+<?php endif; ?>
+<?php if (!empty($mem['sources']) && is_array($mem['sources'])): ?>
+<div class="sources" role="note">
+<strong>Sources</strong>
+<?php foreach ($mem['sources'] as $source): ?>
+<?php if (!is_array($source)) { continue; } ?>
+<span class="source"><span class="src-ref">[<?= h((string)($source['ref'] ?? '')) ?>]</span> <?= h((string)($source['chunk_id'] ?? '')) ?> &middot; <?= h((string)($source['section'] ?? '')) ?> &middot; relevance <?= number_format((float)($source['score'] ?? 0), 2) ?></span>
+<?php endforeach; ?>
+</div>
+<?php endif; ?>
 </div>
 <?php endif; ?>
 <?php if (($message['role'] ?? '') === 'assistant' && is_array($message['invariant_check'] ?? null)): ?>
@@ -3288,7 +3554,7 @@ not verified<?= !empty($inv['error']) ? ' (' . h(text_cut((string)$inv['error'],
 <textarea name="text" rows="8" cols="80" maxlength="<?= MAX_INPUT_CHARS ?>" required><?= h($prompt) ?></textarea>
 <label>AI engine
 <select name="engine">
-<?php foreach (ENGINES as $id => $engine): ?>
+<?php foreach (agent_engines() as $id => $engine): ?>
 <option value="<?= h($id) ?>" data-temperature="<?= supports_temperature($id) ? '1' : '0' ?>" data-temperature-max="<?= supports_temperature($id) ? h(temperature_limit_label(temperature_max($id))) : '' ?>"<?= $engineId === $id ? ' selected' : '' ?>><?= h($engine['label']) ?></option>
 <?php endforeach; ?>
 </select>
@@ -3489,7 +3755,7 @@ var syncChatHeight = function () {
   // Match the chat to the full right-hand column (Memory, Task state, and stats),
   // but only while that column sits beside the chat (on narrow screens it wraps below).
   var sideBySide = right.offsetTop === col.offsetTop;
-  var extra = branchBar ? branchBar.offsetHeight + 8 : 0;
+  var extra = (branchBar && !right.contains(branchBar)) ? branchBar.offsetHeight + 8 : 0;
   c.style.height = sideBySide ? Math.max(382, right.offsetHeight - extra) + 'px' : '';
 };
 syncChatHeight();

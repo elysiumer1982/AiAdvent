@@ -7,6 +7,9 @@ declare(strict_types=1);
 // GET  ?action=compare
 // GET  ?action=samples&strategy=size|structure&indexes=1,100,1000
 // GET  ?action=search&strategy=...&q=...&k=5
+// GET  ?action=chunk&chunk_id=size:6:123
+// POST ?action=answer  {"question":"...","strategy":"size"}
+// POST ?action=answer_eval {"questions":[...],"strategy":"size"}
 // POST ?action=prepare&strategy=size|structure
 // POST ?action=embed&strategy=...&limit=512
 // POST ?action=finalize&strategy=...
@@ -152,6 +155,31 @@ try {
             rag_json(['ok' => true, 'context' => rag_context_block($pdo, $cfg, $q)]);
             break;
 
+        case 'chunk':
+            // Fetch one chunk by its public id (strategy:run_id:chunk_index).
+            // Used by the quote audit to re-check every citation against the
+            // exact stored text, independently of the answer builder.
+            $chunkId = trim((string)($_GET['chunk_id'] ?? $_POST['chunk_id'] ?? ''));
+            if ($chunkId === '') {
+                throw new RuntimeException('chunk_id is required.');
+            }
+            $parts = explode(':', $chunkId);
+            if (count($parts) !== 3) {
+                throw new RuntimeException('chunk_id must look like size:6:123.');
+            }
+            $stmt = $pdo->prepare(
+                'SELECT run_id, strategy, chunk_index, doc_row, start_offset, end_offset,'
+                . ' content, content_chars, content_sha1, title, project, event_time'
+                . ' FROM rag_chunks WHERE run_id = ? AND chunk_index = ? LIMIT 1'
+            );
+            $stmt->execute([(int)$parts[1], (int)$parts[2]]);
+            $row = $stmt->fetch();
+            if (!$row) {
+                throw new RuntimeException('chunk not found: ' . $chunkId);
+            }
+            rag_json(['ok' => true, 'chunk' => $row]);
+            break;
+
         case 'bounds':
             if ($strategy === '') {
                 throw new RuntimeException('strategy is required.');
@@ -270,6 +298,268 @@ try {
                 (string)$cfg['key'],
                 (int)($rag['retrieval_rewrite_timeout'] ?? 30)
             )]);
+            break;
+
+        case 'answer':
+            // One grounded answer: answer + sources + verbatim quotes, or the
+            // explicit "I don't know" gate when retrieval is too weak.
+            set_time_limit(300);
+            $body = json_decode((string)file_get_contents('php://input'), true);
+            if (!is_array($body)) {
+                $body = [];
+            }
+            $question = trim((string)($body['question'] ?? $_GET['q'] ?? $_POST['q'] ?? ''));
+            if ($question === '') {
+                throw new RuntimeException('question is required.');
+            }
+            $answerCfg = $cfg;
+            $answerCfg['rag'] = is_array($cfg['rag'] ?? null) ? $cfg['rag'] : [];
+            $answerStrategy = (string)($body['strategy'] ?? $strategy ?? '');
+            if ($answerStrategy === '') {
+                $answerStrategy = (string)($rag['retrieval_strategy'] ?? 'size');
+            }
+            $answerCfg['rag']['retrieval_strategy'] = $answerStrategy;
+            if (isset($body['mode']) && (string)$body['mode'] !== '') {
+                $answerCfg['rag']['retrieval_mode'] = (string)$body['mode'];
+            }
+            if (isset($body['k'])) {
+                $answerCfg['rag']['retrieval_k'] = max(1, min(20, (int)$body['k']));
+            }
+            if (isset($body['candidates'])) {
+                $answerCfg['rag']['retrieval_candidates'] = max(1, min(100, (int)$body['candidates']));
+            }
+            $pdo = rag_ensure_db($pdo, $cfg);
+            $answer = rag_answer($pdo, $answerCfg, $question);
+            $answer['id'] = (int)($body['id'] ?? 0);
+            $answer['trap'] = !empty($body['trap']);
+            rag_json($answer);
+            break;
+
+        case 'answer_eval':
+            // Batch evaluation for the 10 control questions plus 5 trap
+            // questions. It returns the full answers, sources, quotes and the
+            // aggregate source/quote/unknown metrics.
+            set_time_limit(1800);
+            $body = json_decode((string)file_get_contents('php://input'), true);
+            if (!is_array($body)) {
+                throw new RuntimeException('JSON body is required.');
+            }
+            $questions = is_array($body['questions'] ?? null) ? $body['questions'] : [];
+            if ($questions === []) {
+                throw new RuntimeException('questions are required.');
+            }
+            $answerCfg = $cfg;
+            $answerCfg['rag'] = is_array($cfg['rag'] ?? null) ? $cfg['rag'] : [];
+            $answerStrategy = (string)($body['strategy'] ?? $strategy ?? '');
+            if ($answerStrategy === '') {
+                $answerStrategy = (string)($rag['retrieval_strategy'] ?? 'size');
+            }
+            $answerCfg['rag']['retrieval_strategy'] = $answerStrategy;
+            if (isset($body['mode']) && (string)$body['mode'] !== '') {
+                $answerCfg['rag']['retrieval_mode'] = (string)$body['mode'];
+            }
+            if (isset($body['k'])) {
+                $answerCfg['rag']['retrieval_k'] = max(1, min(20, (int)$body['k']));
+            }
+            if (isset($body['candidates'])) {
+                $answerCfg['rag']['retrieval_candidates'] = max(1, min(100, (int)$body['candidates']));
+            }
+            $pdo = rag_ensure_db($pdo, $cfg);
+            $results = [];
+            foreach ($questions as $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $text = trim((string)($item['question'] ?? ''));
+                if ($text === '') {
+                    continue;
+                }
+                try {
+                    $answer = rag_answer($pdo, $answerCfg, $text);
+                } catch (Throwable $e) {
+                    $answer = rag_unknown_answer($text, 'answer exception: ' . $e->getMessage());
+                }
+                $answer['id'] = (int)($item['id'] ?? 0);
+                $answer['trap'] = !empty($item['trap']);
+                $answer['marker'] = (string)($item['marker'] ?? '');
+                $results[] = $answer;
+            }
+            rag_json(['ok' => true, 'eval' => [
+                'strategy' => $answerStrategy,
+                'mode' => (string)($answerCfg['rag']['retrieval_mode'] ?? ''),
+                'threshold' => (float)($answerCfg['rag']['retrieval_answer_threshold'] ?? 0.45),
+                'results' => $results,
+                'summary' => rag_answer_summary($results),
+            ]]);
+            break;
+
+        case 'reconstruct_eval':
+            // Before/after evaluation for elliptical follow-ups. Each case carries
+            // the dialogue history available at that turn, the raw message, and a
+            // marker that identifies the target chunk. The same retrieval settings
+            // are used for the raw phrase and for the reconstructed question.
+            set_time_limit(1800);
+            $body = json_decode((string)file_get_contents('php://input'), true);
+            if (!is_array($body)) {
+                throw new RuntimeException('JSON body is required.');
+            }
+            $cases = is_array($body['cases'] ?? null) ? $body['cases'] : [];
+            if ($cases === []) {
+                throw new RuntimeException('cases are required.');
+            }
+            $evalStrategy = (string)($body['strategy'] ?? $strategy ?? '');
+            if ($evalStrategy === '') {
+                $evalStrategy = (string)($rag['retrieval_strategy'] ?? 'size');
+            }
+            $evalCfg = $cfg;
+            $evalCfg['rag'] = is_array($cfg['rag'] ?? null) ? $cfg['rag'] : [];
+            $evalCfg['rag']['retrieval_strategy'] = $evalStrategy;
+            if (isset($body['mode']) && (string)$body['mode'] !== '') {
+                $evalCfg['rag']['retrieval_mode'] = (string)$body['mode'];
+            }
+            $evalK = max(1, min(20, (int)($body['k'] ?? ($rag['retrieval_k'] ?? 5))));
+            $evalCfg['rag']['retrieval_k'] = $evalK;
+            if (isset($body['candidates'])) {
+                $evalCfg['rag']['retrieval_candidates'] = max(1, min(100, (int)$body['candidates']));
+            }
+            $pdo = rag_ensure_db($pdo, $cfg);
+            $evalCases = [];
+            $summary = [
+                'cases' => 0,
+                'raw_hits' => 0,
+                'reconstructed_hits' => 0,
+                'improved' => 0,
+                'regressed' => 0,
+                'unchanged_hit' => 0,
+                'unchanged_miss' => 0,
+                'llm' => 0,
+                'heuristic' => 0,
+                'raw' => 0,
+            ];
+            foreach ($cases as $case) {
+                if (!is_array($case)) {
+                    continue;
+                }
+                $question = trim((string)($case['question'] ?? ''));
+                if ($question === '') {
+                    continue;
+                }
+                $history = is_array($case['history'] ?? null) ? $case['history'] : [];
+                $marker = (string)($case['marker'] ?? '');
+                try {
+                    $reconstruction = rag_reconstruct_question($evalCfg, $question, $history, [
+                        'goal' => (string)($case['goal'] ?? ''),
+                        'task_summary' => (string)($case['task_summary'] ?? ''),
+                        'long_term' => (string)($case['long_term'] ?? ''),
+                        'history_limit' => (int)($case['history_limit'] ?? 10),
+                    ]);
+                } catch (Throwable $e) {
+                    $reconstruction = [
+                        'raw' => $question,
+                        'reconstructed' => $question,
+                        'changed' => false,
+                        'method' => 'error',
+                        'subject' => '',
+                        'error' => $e->getMessage(),
+                        'duration' => 0.0,
+                    ];
+                }
+                $reconstructed = trim((string)($reconstruction['reconstructed'] ?? $question));
+                if ($reconstructed === '') {
+                    $reconstructed = $question;
+                }
+                $rawContext = rag_context_block($pdo, $evalCfg, $question);
+                $recContext = rag_context_block($pdo, $evalCfg, $reconstructed);
+                $rawDigest = rag_retrieval_digest($rawContext, $evalK, true);
+                $recDigest = rag_retrieval_digest($recContext, $evalK, true);
+                $rawHit = false;
+                foreach ($rawDigest['passages'] as $row) {
+                    if ($marker !== '' && str_contains((string)($row['content'] ?? ''), $marker)) {
+                        $rawHit = true;
+                        break;
+                    }
+                }
+                $recHit = false;
+                foreach ($recDigest['passages'] as $row) {
+                    if ($marker !== '' && str_contains((string)($row['content'] ?? ''), $marker)) {
+                        $recHit = true;
+                        break;
+                    }
+                }
+                $summary['cases']++;
+                if ($rawHit) {
+                    $summary['raw_hits']++;
+                }
+                if ($recHit) {
+                    $summary['reconstructed_hits']++;
+                }
+                if (!$rawHit && $recHit) {
+                    $summary['improved']++;
+                } elseif ($rawHit && !$recHit) {
+                    $summary['regressed']++;
+                } elseif ($rawHit && $recHit) {
+                    $summary['unchanged_hit']++;
+                } else {
+                    $summary['unchanged_miss']++;
+                }
+                $method = (string)($reconstruction['method'] ?? 'raw');
+                if ($method === 'llm') {
+                    $summary['llm']++;
+                } elseif ($method === 'heuristic') {
+                    $summary['heuristic']++;
+                } else {
+                    $summary['raw']++;
+                }
+                $evalCases[] = [
+                    'id' => (int)($case['id'] ?? 0),
+                    'scenario' => (string)($case['scenario'] ?? ''),
+                    'turn' => (int)($case['turn'] ?? 0),
+                    'question' => $question,
+                    'reconstructed' => $reconstructed,
+                    'changed' => (bool)($reconstruction['changed'] ?? false),
+                    'method' => $method,
+                    'subject' => (string)($reconstruction['subject'] ?? ''),
+                    'error' => $reconstruction['error'] ?? null,
+                    'duration' => (float)($reconstruction['duration'] ?? 0),
+                    'marker' => $marker,
+                    'raw' => [
+                        'top_score' => (float)($rawDigest['top_score'] ?? 0),
+                        'threshold' => (float)($rawDigest['threshold'] ?? 0),
+                        'weak' => (bool)($rawDigest['weak'] ?? true),
+                        'hit' => $rawHit,
+                        'passages' => array_map(static function (array $row) use ($marker): array {
+                            $row['marker_hit'] = $marker !== '' && str_contains((string)($row['content'] ?? ''), $marker);
+                            unset($row['content']);
+                            return $row;
+                        }, $rawDigest['passages']),
+                    ],
+                    'reconstructed_retrieval' => [
+                        'top_score' => (float)($recDigest['top_score'] ?? 0),
+                        'threshold' => (float)($recDigest['threshold'] ?? 0),
+                        'weak' => (bool)($recDigest['weak'] ?? true),
+                        'hit' => $recHit,
+                        'passages' => array_map(static function (array $row) use ($marker): array {
+                            $row['marker_hit'] = $marker !== '' && str_contains((string)($row['content'] ?? ''), $marker);
+                            unset($row['content']);
+                            return $row;
+                        }, $recDigest['passages']),
+                    ],
+                ];
+            }
+            $summary['raw_hit_pct'] = $summary['cases'] > 0
+                ? round($summary['raw_hits'] / $summary['cases'] * 100, 1)
+                : 0.0;
+            $summary['reconstructed_hit_pct'] = $summary['cases'] > 0
+                ? round($summary['reconstructed_hits'] / $summary['cases'] * 100, 1)
+                : 0.0;
+            rag_json(['ok' => true, 'reconstruct_eval' => [
+                'generated_at' => gmdate('c'),
+                'strategy' => $evalStrategy,
+                'k' => $evalK,
+                'threshold' => (float)($evalCfg['rag']['retrieval_answer_threshold'] ?? 0.45),
+                'summary' => $summary,
+                'cases' => $evalCases,
+            ]]);
             break;
 
         case 'eval':

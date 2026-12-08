@@ -150,6 +150,39 @@ return [
         'retrieval_chunk_chars' => 1200,
         'retrieval_max_chars' => 4500,
         'retrieval_timeout' => 45,
+        // Grounded answers: the model must return answer + sources + verbatim
+        // quotes. If the best retrieval score is below the threshold, the
+        // assistant says "I don't know" and asks for a clarification instead of
+        // calling the answer model.
+        'retrieval_answer_url' => 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        'retrieval_answer_model' => 'glm-5.3-flash',
+        'retrieval_answer_temperature' => 0.0,
+        'retrieval_answer_max_tokens' => 1200,
+        'retrieval_answer_timeout' => 120,
+        'retrieval_answer_threshold' => 0.45,
+        'retrieval_answer_min_support' => 0.55,
+        'retrieval_answer_max_sources' => 4,
+        'retrieval_answer_max_quotes' => 4,
+        'retrieval_answer_repair_quotes' => true,
+    ],
+    // Optional local OpenAI-compatible server (llama.cpp, LM Studio, Ollama).
+    // Models appear in the engine selector as local_<model>.
+    'local_llm' => [
+        'url' => 'http://127.0.0.1:8081/v1/chat/completions',
+        'key' => 'local',
+        'models' => [
+            'dolphin-2.9.1-llama3-8b' => 'Dolphin 2.9.1 Llama 3 8B',
+        ],
+    ],
+    // Optional OpenAI-compatible gateway. Models listed here appear in the
+    // engine selector as Lemana_<model>. The gateway key is sent per engine.
+    'gpustack' => [
+        'url' => 'https://gpustack.example.com/v1-openai/chat/completions',
+        'key' => 'CHANGE_ME_GPUSTACK_KEY',
+        'models' => [
+            'default-chat' => 'Default Chat',
+            'deepseek-v4-flash' => 'DeepSeek V4 Flash',
+        ],
     ],
     // Accounts created on first login. Passwords are hashed before they are stored.
     'users' => [

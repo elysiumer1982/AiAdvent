@@ -7,3 +7,7 @@ config.php
 mock/data/*.json
 mock/data/*.lock
 mock/data/*.tmp
+
+# Localhost runtime
+.local/
+config.local.php
