@@ -177,93 +177,170 @@ function tailLines(file, count, maxChars) {
   );
 }
 
-function grepFile(file, pattern, options) {
-  const st = statOf(file);
-  const flags = options.ignore_case ? 'i' : '';
-  let regex;
+function buildRegex(pattern, ignoreCase) {
+  const flags = ignoreCase ? 'i' : '';
   try {
-    regex = new RegExp(pattern, flags);
+    return new RegExp(pattern, flags);
   } catch (e) {
-    regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    return new RegExp(String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
   }
+}
+
+const LONG_LINE_CARRY = 1024 * 1024;
+const LONG_LINE_OVERLAP = 64 * 1024;
+
+// Shared streaming scanner for grep and count_matches. Long lines are searched
+// in segments with an overlap, so every byte is examined once instead of the
+// earlier behaviour of keeping only the newest 1 MiB of a long line.
+function streamScan(file, regex, options, mode) {
+  const st = statOf(file);
+  const isGrep = mode === 'grep';
   const maxMatches = int(options.max_matches, 20, 1, 200);
-  const maxScan = int(options.max_scan_bytes, 16 * 1024 * 1024, 1024, 256 * 1024 * 1024);
+  const maxScan = int(options.max_scan_bytes, 256 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
+  const maxSeconds = int(options.max_seconds, 15, 1, 60);
   const maxChars = int(options.max_chars, DEFAULT_CHARS, 200, MAX_CHARS);
   const startOffset = int(options.start_offset, 0, 0, st.size);
   const fd = openRead(file);
   const buf = Buffer.alloc(CHUNK);
   const decoder = new StringDecoder('utf8');
+  const g = new RegExp(regex.source, regex.flags + 'g');
   const matches = [];
+  const startedAt = Date.now();
   let position = startOffset;
   let scanned = 0;
   let lineNo = 1;
+  let linesScanned = 0;
+  let linesWithMatches = 0;
+  let totalMatches = 0;
+  let firstMatchLine = null;
+  let lastMatchLine = null;
   let carry = '';
+  let currentLineMatched = false;
   let chars = 0;
+  let lastMatch = '';
   let stopped = false;
-  let truncatedLine = false;
+  let timeTruncated = false;
   let longLine = false;
 
-  function consider(line) {
-    if (chars >= maxChars) { stopped = true; return; }
-    let m = null;
-    try { m = regex.exec(line); } catch (e) { m = null; }
-    if (!m) { return; }
-    const index = typeof m.index === 'number' ? m.index : 0;
-    const from = Math.max(0, index - 200);
-    const to = Math.min(line.length, index + 400);
-    let shown = line.slice(from, to);
-    if (from > 0) { shown = '…' + shown; }
-    if (to < line.length) { shown = shown + '…'; }
-    if (line.length > 600) { truncatedLine = true; }
-    const entry = lineNo + ': ' + shown;
-    matches.push(entry);
-    chars += entry.length + 1;
-    if (matches.length >= maxMatches) { stopped = true; }
+  function scanText(text) {
+    if (text === '') { return; }
+    g.lastIndex = 0;
+    let m;
+    while ((m = g.exec(text)) !== null) {
+      totalMatches++;
+      currentLineMatched = true;
+      if (firstMatchLine === null) { firstMatchLine = lineNo; }
+      lastMatchLine = lineNo;
+      lastMatch = m[0];
+      if (isGrep) {
+        const index = typeof m.index === 'number' ? m.index : 0;
+        const from = Math.max(0, index - 200);
+        const to = Math.min(text.length, index + 400);
+        let shown = text.slice(from, to);
+        if (from > 0) { shown = '...' + shown; }
+        if (to < text.length) { shown = shown + '...'; }
+        const entry = lineNo + ': ' + shown;
+        matches.push(entry);
+        chars += entry.length + 1;
+        if (matches.length >= maxMatches || chars >= maxChars) {
+          stopped = true;
+          break;
+        }
+      }
+      if (m[0] === '') { g.lastIndex++; }
+    }
+  }
+
+  function finishLine() {
+    if (currentLineMatched) { linesWithMatches++; }
+    linesScanned++;
+    lineNo++;
+    currentLineMatched = false;
   }
 
   try {
     while (position < st.size && scanned < maxScan && !stopped) {
+      if (Date.now() - startedAt > maxSeconds * 1000) {
+        timeTruncated = true;
+        break;
+      }
       const n = readAt(fd, buf, 0, position);
       if (n <= 0) { break; }
       position += n;
       scanned += n;
       const text = carry + decoder.write(buf.subarray(0, n));
-      const parts = text.split('\n');
-      carry = parts.pop();
-      // A minified or binary-ish file can be one enormous line; keep memory
-      // bounded by retaining only the newest window of it.
-      if (carry.length > 1024 * 1024) {
-        carry = carry.slice(-1024 * 1024);
-        longLine = true;
+      let start = 0;
+      let nl;
+      while (!stopped && (nl = text.indexOf('\n', start)) !== -1) {
+        scanText(text.slice(start, nl));
+        finishLine();
+        start = nl + 1;
       }
-      for (const line of parts) {
-        consider(line);
-        lineNo++;
-        if (stopped) { break; }
+      carry = text.slice(start);
+      if (!stopped && carry.length > LONG_LINE_CARRY) {
+        // Search the front, keep the last overlap for a match that crosses the
+        // cut. The overlap is searched next time, so no byte is skipped.
+        scanText(carry.slice(0, carry.length - LONG_LINE_OVERLAP));
+        carry = carry.slice(carry.length - LONG_LINE_OVERLAP);
+        longLine = true;
       }
     }
     if (!stopped && carry !== '') {
-      consider(carry);
-      if (carry.length > 600) { truncatedLine = true; }
+      scanText(carry);
+      finishLine();
     }
   } finally {
     fs.closeSync(fd);
   }
 
+  return {
+    st, position, scanned, lineNo, linesScanned, linesWithMatches, totalMatches,
+    firstMatchLine, lastMatchLine, lastMatch, matches, stopped, timeTruncated,
+    longLine, startOffset,
+  };
+}
+
+function grepFile(file, pattern, options) {
+  const regex = buildRegex(String(pattern || ''), !!options.ignore_case);
+  const r = streamScan(file, regex, options, 'grep');
   return (
     'file: ' + path.relative(ROOT, file) + '\n' +
-    'total_bytes: ' + st.size + '\n' +
-    'start_offset: ' + startOffset + '\n' +
-    'next_offset: ' + position + '\n' +
-    'scanned_bytes: ' + scanned + '\n' +
-    'scan_truncated: ' + (position < st.size) + '\n' +
-    'matches: ' + matches.length + '\n' +
-    (startOffset > 0 ? 'note: line numbers are relative to start_offset\n' : '') +
-    (truncatedLine ? 'note: at least one long line was shortened\n' : '') +
-    (longLine ? 'note: at least one line exceeded 1 MiB; only its newest part was searched\n' : '') +
-    '\n' + (matches.length ? matches.join('\n') : '(no matches)')
+    'total_bytes: ' + r.st.size + '\n' +
+    'start_offset: ' + r.startOffset + '\n' +
+    'next_offset: ' + r.position + '\n' +
+    'scanned_bytes: ' + r.scanned + '\n' +
+    'scan_truncated: ' + (r.position < r.st.size) + '\n' +
+    'time_truncated: ' + r.timeTruncated + '\n' +
+    'matches: ' + r.matches.length + '\n' +
+    (r.startOffset > 0 ? 'note: line numbers are relative to start_offset\n' : '') +
+    (r.longLine ? 'note: long lines were searched in overlapping segments\n' : '') +
+    '\n' + (r.matches.length ? r.matches.join('\n') : '(no matches)')
   );
 }
+
+function countMatches(file, pattern, options) {
+  const regex = buildRegex(String(pattern || ''), !!options.ignore_case);
+  const r = streamScan(file, regex, options, 'count');
+  const sample = (r.lastMatch || '').slice(0, 200);
+  return (
+    'file: ' + path.relative(ROOT, file) + '\n' +
+    'total_bytes: ' + r.st.size + '\n' +
+    'start_offset: ' + r.startOffset + '\n' +
+    'next_offset: ' + r.position + '\n' +
+    'scanned_bytes: ' + r.scanned + '\n' +
+    'scan_truncated: ' + (r.position < r.st.size) + '\n' +
+    'time_truncated: ' + r.timeTruncated + '\n' +
+    'lines_scanned: ' + r.linesScanned + '\n' +
+    'lines_with_matches: ' + r.linesWithMatches + '\n' +
+    'total_matches: ' + r.totalMatches + '\n' +
+    'first_match_line: ' + (r.firstMatchLine === null ? 'none' : r.firstMatchLine) + '\n' +
+    'last_match_line: ' + (r.lastMatchLine === null ? 'none' : r.lastMatchLine) + '\n' +
+    'last_match_sample: ' + JSON.stringify(sample) + '\n' +
+    (r.startOffset > 0 ? 'note: line numbers are relative to start_offset\n' : '') +
+    (r.longLine ? 'note: long lines were searched in overlapping segments\n' : '')
+  );
+}
+
 
 function readRange(file, options) {
   const st = statOf(file);
@@ -451,7 +528,7 @@ const TOOLS = {
     run: (a) => tailLines(safePath(a.path), int(a.lines, 200, 1, 2000), int(a.max_chars, DEFAULT_CHARS, 200, MAX_CHARS)),
   },
   grep: {
-    description: 'Stream-search file contents with a regular expression. Bounded by matches and scanned bytes; reports whether the scan was truncated.',
+    description: 'Stream-search file contents with a regular expression and return a few snippets. For totals use count_matches instead. Reports scanned bytes, next_offset and whether the scan was truncated.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -459,12 +536,29 @@ const TOOLS = {
         pattern: { type: 'string', description: 'JavaScript regular expression; falls back to a literal string if invalid.' },
         ignore_case: { type: 'boolean' },
         max_matches: { type: 'integer', description: 'Default 20, max 200.' },
-        max_scan_bytes: { type: 'integer', description: 'Default 16 MiB, max 256 MiB.' },
+        max_scan_bytes: { type: 'integer', description: 'Default 256 MiB, max 1 GiB.' },
+        max_seconds: { type: 'integer', description: 'Wall-clock budget for this scan, default 15, max 60.' },
         start_offset: { type: 'integer', description: 'Byte offset to start scanning at (default 0).' },
       },
       required: ['path', 'pattern'],
     },
     run: (a) => grepFile(safePath(a.path), String(a.pattern || ''), a),
+  },
+  count_matches: {
+    description: 'Count regex matches over a whole file range without returning every hit. Use it for full-file or per-endpoint totals; it reports scanned bytes, truncation, and first/last matching line numbers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        pattern: { type: 'string', description: 'JavaScript regular expression; falls back to a literal string if invalid.' },
+        ignore_case: { type: 'boolean' },
+        max_scan_bytes: { type: 'integer', description: 'Default 256 MiB, max 1 GiB.' },
+        max_seconds: { type: 'integer', description: 'Wall-clock budget for this scan, default 15, max 60.' },
+        start_offset: { type: 'integer', description: 'Byte offset to start scanning at (default 0).' },
+      },
+      required: ['path', 'pattern'],
+    },
+    run: (a) => countMatches(safePath(a.path), String(a.pattern || ''), a),
   },
   list_allowed_directories: {
     description: 'Show the only directory this server may read.',

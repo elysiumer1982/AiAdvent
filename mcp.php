@@ -8,7 +8,8 @@ declare(strict_types=1);
 
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const MCP_CONNECT_TIMEOUT = 8;
-const MCP_REQUEST_TIMEOUT = 20;
+// A full-file count over a multi-GB log can exceed the old 20 s budget.
+const MCP_REQUEST_TIMEOUT = 60;
 // Local servers may need to start Node and open a large directory first.
 const MCP_STDIO_START_TIMEOUT = 120;
 // Cap a single stdio response. The 128M PHP memory limit cannot hold a whole
@@ -729,7 +730,8 @@ function mcp_prompt(array $sessions): string
         . 'MCP servers are connected for this request only and are closed when the request ends. '
         . 'Use their tools when the task needs them and prefer them over guessing. '
         . 'Some servers expose a read-only local filesystem; for large files use head/tail '
-        . 'windows, byte ranges, or grep instead of whole-file reads. '
+        . 'windows, byte ranges, grep for snippets and count_matches for totals instead of '
+        . 'whole-file reads. '
         . 'MCP tool names start with mcp_<server>_<tool>.' . "\n"
         . implode("\n", $lines);
 }

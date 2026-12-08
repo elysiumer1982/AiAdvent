@@ -39,6 +39,7 @@ return [
         //         'head_lines',
         //         'tail_lines',
         //         'grep',
+        //         'count_matches',
         //         'list_allowed_directories',
         //     ],
         // ],
