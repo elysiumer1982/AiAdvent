@@ -17,30 +17,28 @@ return [
     // to skip a server. GitHub needs a token; empty means the server is skipped.
     // An optional 'tools' list limits which of the server's tools the model sees.
     'mcp' => [
-        // Local MCP server: JSON-RPC over stdin/stdout, no URL. Install once with
-        //   npm install --prefix <app>/.mcp @modelcontextprotocol/server-filesystem
-        // 'command' is an argv array (no shell), 'cwd' is the working directory.
-        // '--read-only' makes every tool read-only; the last argument is the only
-        // directory the server may touch. Keep 'enabled' false until node and the
-        // package are installed.
+        // Local MCP server: JSON-RPC over stdin/stdout, no URL. 'command' is an
+        // argv array (no shell) and 'cwd' is the working directory. mcp-log-server.js
+        // is a dependency-free, read-only streaming reader for large logs: byte
+        // ranges, head/tail windows and bounded grep. Its last argument is the only
+        // directory it may read, and it refuses whole reads over 1 MiB.
         // 'filesystem' => [
-        //     'label' => 'Local files (read-only)',
+        //     'label' => 'Local logs (read-only)',
         //     'command' => [
         //         'C:\\Program Files\\nodejs\\node.exe',
-        //         __DIR__ . '/.mcp/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js',
-        //         '--read-only',
+        //         __DIR__ . '/mcp-log-server.js',
         //         'E:\\downloads\\logs',
         //     ],
         //     'cwd' => __DIR__,
         //     'enabled' => false,
         //     'tools' => [
-        //         'read_text_file',
-        //         'read_multiple_files',
         //         'list_directory',
-        //         'list_directory_with_sizes',
-        //         'directory_tree',
-        //         'search_files',
         //         'get_file_info',
+        //         'read_text_file',
+        //         'read_range',
+        //         'head_lines',
+        //         'tail_lines',
+        //         'grep',
         //         'list_allowed_directories',
         //     ],
         // ],
