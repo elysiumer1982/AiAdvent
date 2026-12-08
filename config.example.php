@@ -17,6 +17,33 @@ return [
     // to skip a server. GitHub needs a token; empty means the server is skipped.
     // An optional 'tools' list limits which of the server's tools the model sees.
     'mcp' => [
+        // Local MCP server: JSON-RPC over stdin/stdout, no URL. Install once with
+        //   npm install --prefix <app>/.mcp @modelcontextprotocol/server-filesystem
+        // 'command' is an argv array (no shell), 'cwd' is the working directory.
+        // '--read-only' makes every tool read-only; the last argument is the only
+        // directory the server may touch. Keep 'enabled' false until node and the
+        // package are installed.
+        // 'filesystem' => [
+        //     'label' => 'Local files (read-only)',
+        //     'command' => [
+        //         'C:\\Program Files\\nodejs\\node.exe',
+        //         __DIR__ . '/.mcp/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js',
+        //         '--read-only',
+        //         'E:\\downloads\\logs',
+        //     ],
+        //     'cwd' => __DIR__,
+        //     'enabled' => false,
+        //     'tools' => [
+        //         'read_text_file',
+        //         'read_multiple_files',
+        //         'list_directory',
+        //         'list_directory_with_sizes',
+        //         'directory_tree',
+        //         'search_files',
+        //         'get_file_info',
+        //         'list_allowed_directories',
+        //     ],
+        // ],
         // Free, no key, no account, read-only, global: NWS inside the US and
         // Open-Meteo elsewhere. Rate limited to 30 tool calls a minute.
         'weather' => [
