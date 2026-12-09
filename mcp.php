@@ -90,6 +90,7 @@ function mcp_config(array $cfg): array
             'token' => trim((string)($conf['token'] ?? '')),
             'headers' => is_array($conf['headers'] ?? null) ? $conf['headers'] : [],
             'allow_tools' => $allow,
+            'timeout' => (int)($conf['timeout'] ?? 0),
         ];
     }
     return $servers;
@@ -512,6 +513,7 @@ function mcp_open_session(array $server): array
         'token' => $server['token'],
         'headers' => $server['headers'],
         'allow_tools' => $server['allow_tools'] ?? [],
+        'timeout' => (int)($server['timeout'] ?? 0),
         'session_id' => null,
         'protocol' => MCP_PROTOCOL_VERSION,
         'next_id' => 1,
@@ -739,10 +741,11 @@ function mcp_prompt(array $sessions): string
 // Calls one MCP tool and flattens its content blocks into model-friendly text.
 function mcp_call_tool(array &$session, string $tool, array $args, int $maxChars = MCP_MAX_RESULT_CHARS): array
 {
+    $timeout = !empty($session['timeout']) ? (float)$session['timeout'] : null;
     $response = mcp_rpc($session, 'tools/call', [
         'name' => $tool,
         'arguments' => $args === [] ? new stdClass() : $args,
-    ]);
+    ], false, $timeout);
     if (isset($response['error'])) {
         return ['error' => 'MCP error: ' . (string)($response['error']['message'] ?? 'unknown error')];
     }

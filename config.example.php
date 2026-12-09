@@ -61,8 +61,10 @@ return [
         //         'GRAFANA_ORG_ID' => '1',
         //         'GRAFANA_LOG_ROOT' => 'E:\\downloads\\logs',
         //         'GRAFANA_TOKEN_FILE' => __DIR__ . '/.local/grafana-token',
+        //         'GRAFANA_COOKIE_FILE' => __DIR__ . '/.local/grafana-cookie',
         //     ],
         //     'enabled' => false,
+        //     'timeout' => 900,
         //     'tools' => ['download_logs', 'query_logs', 'check_access'],
         // ],
         // Free, no key, no account, read-only, global: NWS inside the US and
