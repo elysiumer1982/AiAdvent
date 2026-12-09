@@ -43,6 +43,28 @@ return [
         //         'list_allowed_directories',
         //     ],
         // ],
+        // Grafana Loki downloader: when a Loki query hits the line limit, the
+        // server splits the time range and queries both halves until every
+        // chunk is below the limit, then writes NDJSON plus a manifest. Grafana
+        // is behind Dex SSO; put a service-account token in .local/grafana-token
+        // (GRAFANA_TOKEN_FILE) or a browser Cookie header in GRAFANA_COOKIE_FILE.
+        // 'grafana' => [
+        //     'label' => 'Grafana Loki logs',
+        //     'command' => [
+        //         'C:\\Program Files\\nodejs\\node.exe',
+        //         __DIR__ . '/mcp-grafana-logs.js',
+        //     ],
+        //     'cwd' => __DIR__,
+        //     'env' => [
+        //         'GRAFANA_URL' => 'https://grafana-os1c-polaris-prod-01.apps.lmru.tech',
+        //         'GRAFANA_DATASOURCE_UID' => 'chlog-loki',
+        //         'GRAFANA_ORG_ID' => '1',
+        //         'GRAFANA_LOG_ROOT' => 'E:\\downloads\\logs\\grafana',
+        //         'GRAFANA_TOKEN_FILE' => __DIR__ . '/.local/grafana-token',
+        //     ],
+        //     'enabled' => false,
+        //     'tools' => ['download_logs', 'query_logs', 'check_access'],
+        // ],
         // Free, no key, no account, read-only, global: NWS inside the US and
         // Open-Meteo elsewhere. Rate limited to 30 tool calls a minute.
         'weather' => [
