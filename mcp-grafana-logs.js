@@ -31,7 +31,7 @@ const readline = require('readline');
 const BASE = (process.env.GRAFANA_URL || 'https://grafana-os1c-polaris-prod-01.apps.lmru.tech').replace(/\/+$/, '');
 const DATASOURCE = process.env.GRAFANA_DATASOURCE_UID || 'chlog-loki';
 const ORG_ID = process.env.GRAFANA_ORG_ID || '1';
-const LOG_ROOT = path.resolve(process.env.GRAFANA_LOG_ROOT || 'E:\\downloads\\logs\\grafana');
+const LOG_ROOT = path.resolve(process.env.GRAFANA_LOG_ROOT || 'E:\\downloads\\logs');
 const DEFAULT_QUERY = '{namespace="allure"}';
 const DEFAULT_LIMIT = 5000;
 const MAX_LIMIT = 5000;

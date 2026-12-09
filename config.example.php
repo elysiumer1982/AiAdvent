@@ -59,7 +59,7 @@ return [
         //         'GRAFANA_URL' => 'https://grafana-os1c-polaris-prod-01.apps.lmru.tech',
         //         'GRAFANA_DATASOURCE_UID' => 'chlog-loki',
         //         'GRAFANA_ORG_ID' => '1',
-        //         'GRAFANA_LOG_ROOT' => 'E:\\downloads\\logs\\grafana',
+        //         'GRAFANA_LOG_ROOT' => 'E:\\downloads\\logs',
         //         'GRAFANA_TOKEN_FILE' => __DIR__ . '/.local/grafana-token',
         //     ],
         //     'enabled' => false,
