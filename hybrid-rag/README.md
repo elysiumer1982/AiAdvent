@@ -54,6 +54,21 @@ Results are written to `E:\downloads\logs\`:
 
 Lost answers full→tight: local 2 (F2, F4), Lemana 3 (F2, F4, F5).
 
+## Local model comparison (2026-12-10)
+
+Both installed chat models on the same 10 questions, full context, strict JSON
+with retries, streamed to measure TTFT and tokens/s while sampling RAM and VRAM.
+
+| Model | Correct | 1st-pass | Retries | Trick halluc. | TTFT cold/warm | tok/s | RAM idle/peak | VRAM |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3 30B A3B Q4_K_M | **9/10** | 9/10 | 2 | 1/3 | 4.88 / 1.11 s | 22.0 | 19.9 / 20.1 GB | 1.84 GB |
+| Dolphin 2.9.1 Llama 3 8B Q5_K_M | **5/10** | 3/10 | 14 | 2/3 | 0.09 / 0.61 s | 35.1 | 5.9 / 8.0 GB | 5.98 GB |
+
+Dolphin is 1.6x faster and fits the 8 GB GPU, but fails strict citations and
+hallucinates numbers (F3: 25,252 vs 2,252 uploads). Qwen stays the RAG model;
+Dolphin is for open-ended chat. Run with `py compare_local_models.py --port
+<port> --pid <llama-server pid> --label <name> --engine qwen|dolphin --out <json>`.
+
 ## Known limitations
 
 - The corpus is the incident report plus log distractors, not the raw 800 MB of
